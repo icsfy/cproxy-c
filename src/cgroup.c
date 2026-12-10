@@ -18,6 +18,17 @@ static int write_cg_file(const char *name, const char *fmt, ...) {
     return (res < 0 || close_res != 0) ? -1 : 0;
 }
 
+static FILE *open_cgroup_procs(const char *cgroup_path, const char *mode) {
+    char path[PATH_MAX + 64];
+    snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup_path);
+    FILE *f = fopen(path, mode);
+    if (!f) {
+        snprintf(path, sizeof(path), "%s/tasks", cgroup_path);
+        f = fopen(path, mode);
+    }
+    return f;
+}
+
 static int add_pid_to_cgroup(pid_t pid, const char *path) {
     char file[PATH_MAX + 64];
     snprintf(file, sizeof(file), "%s/cgroup.procs", path);
@@ -31,7 +42,7 @@ static int add_pid_to_cgroup(pid_t pid, const char *path) {
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%d\n", pid);
     ssize_t written;
-    while ((written = write(fd, buf, len)) == -1 && errno == EINTR);
+    while ((written = write(fd, buf, (size_t)len)) == -1 && errno == EINTR);
     int saved_errno = (written == len) ? 0 : (errno != 0 ? errno : EIO);
     int close_res = close(fd);
     if (saved_errno != 0) {
@@ -42,59 +53,91 @@ static int add_pid_to_cgroup(pid_t pid, const char *path) {
 }
 
 static void move_pids_to_parent(const char *cgroup_path, const char *parent_path) {
-    char path[PATH_MAX + 64];
-    snprintf(path, sizeof(path), "%s/cgroup.procs", cgroup_path);
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        snprintf(path, sizeof(path), "%s/tasks", cgroup_path);
-        f = fopen(path, "r");
-    }
+    FILE *f = open_cgroup_procs(cgroup_path, "r");
+    if (!f) return;
 
-    if (f) {
-        pid_t *pids = NULL;
-        int count = 0;
-        int capacity = 0;
-        char buf[32];
-        while (fgets(buf, sizeof(buf), f)) {
-            pid_t pid = (pid_t)strtol(buf, NULL, 10);
-            if (pid > 0) {
-                if (count >= capacity) {
-                    capacity = capacity == 0 ? 16 : capacity * 2;
-                    pid_t *temp = realloc(pids, capacity * sizeof(pid_t));
-                    if (!temp) {
-                        perror("realloc failed");
-                        break;
-                    }
-                    pids = temp;
+    pid_t *pids = NULL;
+    int count = 0;
+    int capacity = 0;
+    char buf[32];
+    while (fgets(buf, sizeof(buf), f)) {
+        pid_t pid = (pid_t)strtol(buf, NULL, 10);
+        if (pid > 0) {
+            if (count >= capacity) {
+                int new_cap = (capacity == 0) ? 16 : capacity * 2;
+                pid_t *temp = realloc(pids, (size_t)new_cap * sizeof(pid_t));
+                if (!temp) {
+                    perror("realloc failed");
+                    break;
                 }
-                pids[count++] = pid;
+                pids = temp;
+                capacity = new_cap;
             }
+            pids[count++] = pid;
         }
-        fclose(f);
-
-        for (int i = 0; i < count; i++) {
-            add_pid_to_cgroup(pids[i], parent_path);
-        }
-        free(pids);
     }
+    fclose(f);
+
+    for (int i = 0; i < count; i++) {
+        add_pid_to_cgroup(pids[i], parent_path);
+    }
+    free(pids);
 }
 
-static void get_current_cgroup_path(char *buf, size_t len) {
+static bool controller_list_has(const char *controllers, size_t len, const char *target) {
+    size_t target_len = strlen(target);
+    const char *p = controllers;
+    const char *end = controllers + len;
+    while (p < end) {
+        const char *comma = memchr(p, ',', (size_t)(end - p));
+        size_t tok_len = comma ? (size_t)(comma - p) : (size_t)(end - p);
+        if (tok_len == target_len && memcmp(p, target, target_len) == 0) {
+            return true;
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return false;
+}
+
+// Read relative cgroup path from /proc/<pid>/cgroup (or /proc/self/cgroup if pid == 0).
+static void get_pid_cgroup_path(pid_t pid, char *buf, size_t len, bool is_v2) {
     buf[0] = '\0';
-    FILE *f = fopen("/proc/self/cgroup", "r");
+    char proc_path[64];
+    if (pid > 0) {
+        snprintf(proc_path, sizeof(proc_path), "/proc/%d/cgroup", pid);
+    } else {
+        snprintf(proc_path, sizeof(proc_path), "/proc/self/cgroup");
+    }
+
+    FILE *f = fopen(proc_path, "r");
     if (!f) return;
 
     char line[4096];
     while (fgets(line, sizeof(line), f)) {
         // v2: 0::/path
-        // v1: 1:net_cls:/path
-        char *p = strchr(line, ':');
-        if (p && *(p+1) == ':') { // v2
-            p += 2;
+        // v1: 1:net_cls:/path  or  1:net_cls,net_prio:/path
+        char *c1 = strchr(line, ':');
+        if (!c1) continue;
+        char *c2 = strchr(c1 + 1, ':');
+        if (!c2) continue;
+
+        bool match = false;
+        if (is_v2) {
+            match = (c2 == c1 + 1);
+        } else {
+            match = controller_list_has(c1 + 1, (size_t)(c2 - (c1 + 1)), "net_cls");
+        }
+
+        if (match) {
+            char *p = c2 + 1;
             char *nl = strchr(p, '\n');
             if (nl) *nl = '\0';
-            if (strcmp(p, "/") == 0) buf[0] = '\0';
-            else snprintf(buf, len, "%s", p);
+            if (strcmp(p, "/") == 0) {
+                buf[0] = '\0';
+            } else {
+                snprintf(buf, len, "%s", p);
+            }
             break;
         }
     }
@@ -107,8 +150,9 @@ int init_cgroup_support(void) {
         g_ctx.is_v2 = true;
         snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup");
     } else {
+        g_ctx.is_v2 = false;
         snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup/net_cls");
-        if (stat(g_ctx.cg_base, &st) != 0) {
+        if (!g_ctx.dry_run && stat(g_ctx.cg_base, &st) != 0) {
             log_error("Cgroup v1 net_cls controller not found at %s", g_ctx.cg_base);
             return -1;
         }
@@ -118,19 +162,34 @@ int init_cgroup_support(void) {
 
 int setup_cgroup(pid_t pid) {
     char rel_path[PATH_MAX] = "";
-    if (g_ctx.is_v2) {
-        get_current_cgroup_path(rel_path, sizeof(rel_path));
+    if (g_ctx.is_attaching) {
+        // Create the proxy cgroup inside the target process's own cgroup so
+        // it stays within its systemd slice/service and restores cleanly on exit.
+        get_pid_cgroup_path(pid, rel_path, sizeof(rel_path), g_ctx.is_v2);
+    } else if (g_ctx.is_v2) {
+        get_pid_cgroup_path(0, rel_path, sizeof(rel_path), true);
     }
 
     const char *rp = rel_path;
     if (rp[0] == '/' && rp[1] == '\0') rp = "";
+
+    if (g_ctx.is_attaching) {
+        if (snprintf(g_ctx.orig_cgroup_path, sizeof(g_ctx.orig_cgroup_path), "%s%s", g_ctx.cg_base, rp) >= (int)sizeof(g_ctx.orig_cgroup_path)) {
+            log_error("Original cgroup path too long");
+            return -1;
+        }
+    } else {
+        g_ctx.orig_cgroup_path[0] = '\0';
+    }
 
     if (snprintf(g_ctx.cgroup_path, sizeof(g_ctx.cgroup_path), "%s%s/cproxy-%d", g_ctx.cg_base, rp, pid) >= (int)sizeof(g_ctx.cgroup_path)) {
         log_error("Cgroup path too long");
         return -1;
     }
 
-    if (g_ctx.verbose) log_info("Creating cgroup: %s", g_ctx.cgroup_path);
+    if (g_ctx.verbose || g_ctx.dry_run) {
+        log_debug("Creating cgroup: %s", g_ctx.cgroup_path);
+    }
 
     if (g_ctx.dry_run) {
         g_ctx.cgroup_created = true;
@@ -149,9 +208,10 @@ int setup_cgroup(pid_t pid) {
     }
 
     if (!g_ctx.is_v2) {
-        unsigned int classid = (((unsigned int)(pid >> 16) + 1) << 16) | (pid & 0xFFFF);
+        uint32_t classid = get_cgroup_v1_classid(pid);
         if (write_cg_file("net_cls.classid", "0x%08x\n", classid) != 0) {
-            log_warn("Failed to set net_cls.classid");
+            log_error("Failed to set net_cls.classid (refusing to continue with unproxied traffic)");
+            return -1;
         }
     }
     return 0;
@@ -159,13 +219,7 @@ int setup_cgroup(pid_t pid) {
 
 int is_cgroup_empty(void) {
     if (!g_ctx.cgroup_created || g_ctx.cgroup_path[0] == '\0') return 1;
-    char path[PATH_MAX + 64];
-    snprintf(path, sizeof(path), "%s/cgroup.procs", g_ctx.cgroup_path);
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        snprintf(path, sizeof(path), "%s/tasks", g_ctx.cgroup_path);
-        f = fopen(path, "r");
-    }
+    FILE *f = open_cgroup_procs(g_ctx.cgroup_path, "r");
     if (!f) return 1;
 
     char buf[32];
@@ -181,12 +235,10 @@ int is_cgroup_empty(void) {
     return empty;
 }
 
-void kill_cgroup_processes(void) {
-    if (!g_ctx.cgroup_created || g_ctx.cgroup_path[0] == '\0') return;
-
+static void kill_cgroup_processes_at(const char *cg_path) {
     // 1. Try atomic cgroup.kill (cgroup v2 on Linux 5.14+)
     char kill_file[PATH_MAX + 64];
-    snprintf(kill_file, sizeof(kill_file), "%s/cgroup.kill", g_ctx.cgroup_path);
+    snprintf(kill_file, sizeof(kill_file), "%s/cgroup.kill", cg_path);
     FILE *f = fopen(kill_file, "w");
     if (f) {
         fprintf(f, "1\n");
@@ -195,14 +247,7 @@ void kill_cgroup_processes(void) {
     }
 
     // 2. Fallback: sweep cgroup.procs / tasks and kill all remaining processes
-    char procs_file[PATH_MAX + 64];
-    snprintf(procs_file, sizeof(procs_file), "%s/cgroup.procs", g_ctx.cgroup_path);
-    f = fopen(procs_file, "r");
-    if (!f) {
-        snprintf(procs_file, sizeof(procs_file), "%s/tasks", g_ctx.cgroup_path);
-        f = fopen(procs_file, "r");
-    }
-
+    f = open_cgroup_procs(cg_path, "r");
     if (f) {
         char buf[32];
         while (fgets(buf, sizeof(buf), f)) {
@@ -215,22 +260,37 @@ void kill_cgroup_processes(void) {
     }
 }
 
+void kill_cgroup_processes(void) {
+    if (!g_ctx.cgroup_created || g_ctx.cgroup_path[0] == '\0') return;
+    if (g_ctx.dry_run) return;
+    kill_cgroup_processes_at(g_ctx.cgroup_path);
+}
+
 void cleanup_cgroup(void) {
     if (!g_ctx.cgroup_created || g_ctx.cgroup_path[0] == '\0') return;
 
     if (g_ctx.dry_run) {
+        log_debug("Removing cgroup: %s", g_ctx.cgroup_path);
         g_ctx.cgroup_created = false;
         return;
     }
 
-    // Move processes to parent
+    // Move remaining processes back to original cgroup (attach mode) or parent cgroup
     char parent_path[PATH_MAX];
-    snprintf(parent_path, sizeof(parent_path), "%s", g_ctx.cgroup_path);
-    char *last_slash = strrchr(parent_path, '/');
-    if (last_slash) {
-        *last_slash = '\0';
+    const char *restore_path = NULL;
+    if (g_ctx.orig_cgroup_path[0] != '\0') {
+        restore_path = g_ctx.orig_cgroup_path;
+    } else {
+        snprintf(parent_path, sizeof(parent_path), "%s", g_ctx.cgroup_path);
+        char *last_slash = strrchr(parent_path, '/');
+        if (last_slash) {
+            *last_slash = '\0';
+            restore_path = parent_path;
+        }
+    }
 
-        move_pids_to_parent(g_ctx.cgroup_path, parent_path);
+    if (restore_path) {
+        move_pids_to_parent(g_ctx.cgroup_path, restore_path);
     }
 
     int rmdir_retries = 10;
@@ -260,54 +320,38 @@ static void cleanup_stale_cgroups_recursive(const char *base_path, int depth) {
             continue;
         }
 
-        // Determine if it's a directory
         bool is_dir = false;
         if (entry->d_type == DT_DIR) {
             is_dir = true;
         } else if (entry->d_type == DT_UNKNOWN) {
             struct stat st;
-            if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
                 is_dir = true;
             }
         }
+        if (!is_dir) continue;
 
-        if (strncmp(entry->d_name, "cproxy-", 7) == 0 && is_dir) {
-            pid_t pid = (pid_t)strtol(entry->d_name + 7, NULL, 10);
-            if (pid > 0 && !is_pid_alive(pid)) {
-                // Try to move processes to parent first
-                char parent_path[PATH_MAX];
-                snprintf(parent_path, sizeof(parent_path), "%s", base_path);
+        // Depth-first traversal so nested cproxy-* cgroups are cleaned before parents
+        cleanup_stale_cgroups_recursive(path, depth + 1);
 
-                move_pids_to_parent(path, parent_path);
+        if (strncmp(entry->d_name, "cproxy-", 7) == 0) {
+            long parsed_pid = 0;
+            if (parse_strict_long(entry->d_name + 7, 1, MAX_LINUX_PID, &parsed_pid) != 0) {
+                continue;
+            }
+            if (!is_pid_alive((pid_t)parsed_pid)) {
+                if (g_ctx.dry_run) {
+                    log_info("[DRY-RUN] Would remove stale cgroup: %s", path);
+                    continue;
+                }
+
+                move_pids_to_parent(path, base_path);
 
                 if (rmdir(path) != 0 && errno != ENOENT) {
-                    // If rmdir failed (likely due to lingering orphaned processes),
-                    // attempt to kill any remaining processes in this stale cgroup
-                    char kill_file[PATH_MAX + 64];
-                    snprintf(kill_file, sizeof(kill_file), "%s/cgroup.kill", path);
-                    FILE *kf = fopen(kill_file, "w");
-                    if (kf) {
-                        fprintf(kf, "1\n");
-                        fclose(kf);
-                    } else {
-                        char procs_file[PATH_MAX + 64];
-                        snprintf(procs_file, sizeof(procs_file), "%s/cgroup.procs", path);
-                        FILE *pf = fopen(procs_file, "r");
-                        if (!pf) {
-                            snprintf(procs_file, sizeof(procs_file), "%s/tasks", path);
-                            pf = fopen(procs_file, "r");
-                        }
-                        if (pf) {
-                            char pbuf[32];
-                            while (fgets(pbuf, sizeof(pbuf), pf)) {
-                                pid_t leftover = (pid_t)strtol(pbuf, NULL, 10);
-                                if (leftover > 0 && is_pid_alive(leftover)) kill(leftover, SIGKILL);
-                            }
-                            fclose(pf);
-                        }
-                    }
+                    // Kill any lingering orphaned processes inside the stale cgroup
+                    kill_cgroup_processes_at(path);
                     usleep(30000);
-                    move_pids_to_parent(path, parent_path);
+                    move_pids_to_parent(path, base_path);
                     rmdir(path);
                 }
 
@@ -315,16 +359,13 @@ static void cleanup_stale_cgroups_recursive(const char *base_path, int depth) {
                     log_info("Removed stale cgroup: %s", path);
                 }
             }
-        } else if (is_dir) {
-            cleanup_stale_cgroups_recursive(path, depth + 1);
         }
     }
     closedir(dir);
 }
 
 void cleanup_stale_cgroups(void) {
-    const char *bases[] = {"/sys/fs/cgroup", "/sys/fs/cgroup/net_cls"};
-    for (int b = 0; b < 2; b++) {
-        cleanup_stale_cgroups_recursive(bases[b], 0);
+    if (g_ctx.cg_base[0] != '\0') {
+        cleanup_stale_cgroups_recursive(g_ctx.cg_base, 0);
     }
 }

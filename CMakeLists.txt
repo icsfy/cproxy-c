@@ -12,9 +12,10 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 # Hardening & Security Compilation Flags (matching Makefile)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(
-        -Wall -Wextra -Werror -O2
+        -Wall -Wextra -Werror
+        $<$<NOT:$<CONFIG:Debug>>:-O2>
+        $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
         -fstack-protector-strong
-        -D_FORTIFY_SOURCE=2
         -D_GNU_SOURCE
         -fPIE
     )

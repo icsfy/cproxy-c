@@ -11,7 +11,7 @@ Traditional tools like `proxychains` rely on `LD_PRELOAD` to hook socket functio
 ### Key Advantages
 *   **Robust Privilege Dropping:** Safely elevates to root to set up rules, then flawlessly drops privileges back to the original user (restoring `HOME`, `USER`, and supplementary groups like `docker`).
 *   **Zero Dependencies:** Directly interacts with Linux system calls and iptables. No heavy build tooling required.
-*   **Micro Footprint:** Compiled binary is **under 50KB**, perfect for embedded routers or resource-constrained containers.
+*   **Micro Footprint:** Compiled binary is **under 100KB**, perfect for embedded routers or resource-constrained containers.
 *   **Sanitizer & Debugger Friendly:** Because it does not use `LD_PRELOAD` or inject any code into the target process's memory space, you can flawlessly run applications compiled with **Address Sanitizer (ASan)**, **Valgrind**, or under **GDB**. (Proxychains notoriously crashes ASan-instrumented binaries due to libc interception conflicts).
 
 ---
@@ -87,7 +87,7 @@ sudo ./cproxy --mode tproxy --port 1080 --bypass "192.168.0.0/16,10.0.0.0/8" -- 
 ```
 
 ### 6. Attaching to a Running Daemon (e.g., Docker)
-Take over the traffic of a currently running process.
+Take over the traffic of a currently running process (for example, routing `dockerd`'s own image pulls through a proxy; see limitations below regarding spawned containers).
 ```bash
 sudo ./cproxy --mode tproxy --port 1080 --pid $(pidof dockerd)
 ```
@@ -166,10 +166,11 @@ sudo chmod u+s cproxy
 ```
 
 **Usage:**
-Now you can use `cproxy-c` transparently without `sudo`. Your original environment (like `PATH`, shell functions, and `NODE_ENV`) remains completely untouched:
+Now you can use `cproxy-c` transparently without `sudo`. Your original environment (like `HOME`, `PATH`, shell functions, and `NODE_ENV`) and supplementary groups remain untouched:
 ```bash
 ./cproxy --mode tproxy --port 1080 -- curl http://api.ipify.org
 ```
+*(Security note: in SetUID mode, `--mount`, `--user`, and `--clean` are disabled and require real root via `sudo`. Using `--hosts` or `--resolvconf` in SetUID mode automatically enables `PR_SET_NO_NEW_PRIVS` for the target process.)*
 
 ---
 

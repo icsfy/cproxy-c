@@ -1,5 +1,19 @@
 #!/bin/bash
-# Simple test script for cproxy
+# Test script for cproxy
+
+ORIG_UID=$(id -u)
+ORIG_GID=$(id -g)
+TMP_HOSTS=""
+
+cleanup_test_sh() {
+    if [ -f ./cproxy ]; then
+        sudo chown "${ORIG_UID}:${ORIG_GID}" ./cproxy 2>/dev/null || true
+        sudo chmod 0755 ./cproxy 2>/dev/null || true
+    fi
+    sudo ip rule del fwmark 0x12345 table 74565 2>/dev/null || true
+    [ -n "$TMP_HOSTS" ] && rm -f "$TMP_HOSTS"
+}
+trap cleanup_test_sh EXIT
 
 # Check if built
 if [ ! -f ./cproxy ]; then
@@ -89,7 +103,7 @@ else
     exit 1
 fi
 
-# 9. Verify sudo / privilege elevation works under setuid cproxy
+# 9. Verify sudo / privilege elevation, HOME preservation, and SetUID restrictions
 sudo chown root:root cproxy && sudo chmod 4755 cproxy
 OUTPUT=$(./cproxy --mode redirect --port 1080 -- sudo whoami 2>&1)
 if [[ "$OUTPUT" == *"root"* ]]; then
@@ -98,6 +112,37 @@ else
     echo "[FAIL] sudo failed under cproxy: $OUTPUT"
     exit 1
 fi
+
+CUSTOM_HOME_OUT=$(HOME=/tmp/cproxy_custom_home ./cproxy --mode direct -- sh -c 'echo "$HOME"')
+if [ "$CUSTOM_HOME_OUT" = "/tmp/cproxy_custom_home" ]; then
+    echo "[PASS] SetUID mode preserves caller HOME environment"
+else
+    echo "[FAIL] SetUID mode clobbered HOME: $CUSTOM_HOME_OUT"
+    exit 1
+fi
+
+./cproxy --clean > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --clean rejected in SetUID mode"
+else
+    echo "[FAIL] --clean was allowed in SetUID mode"
+    exit 1
+fi
+
+TMP_HOSTS=$(mktemp)
+echo "127.0.2.9 cproxy-setuid.test" > "$TMP_HOSTS"
+NNP_OUT=$(./cproxy --mode direct --hosts "$TMP_HOSTS" -- sh -c 'grep -E "^NoNewPrivs:" /proc/self/status; cat /etc/hosts')
+if echo "$NNP_OUT" | grep -q "NoNewPrivs:[[:space:]]*1" && echo "$NNP_OUT" | grep -q "cproxy-setuid.test"; then
+    echo "[PASS] SetUID --hosts mounts safely and enables NoNewPrivs"
+else
+    echo "[FAIL] SetUID --hosts failed NoNewPrivs or mount check: $NNP_OUT"
+    exit 1
+fi
+rm -f "$TMP_HOSTS"
+TMP_HOSTS=""
+
+# Restore normal permissions after SetUID tests
+sudo chown "${ORIG_UID}:${ORIG_GID}" cproxy && sudo chmod 0755 cproxy
 
 # 10. IPv4-only and IPv6-only dry run tests
 sudo ./cproxy -D -4 --mode tproxy --port 1080 -- ls > /dev/null 2>&1
@@ -307,12 +352,15 @@ else
     exit 1
 fi
 
-# 24. Reject out-of-range PID
-sudo ./cproxy -i 99999999 > /dev/null 2>&1
-if [ $? -ne 0 ]; then
-    echo "[PASS] Out-of-range PID rejected"
+# 24. Non-root --dry-run works without sudo and does NOT execute the target command
+DRY_MARKER=$(mktemp -u)
+DRY_OUT=$(./cproxy --dry-run -- touch "$DRY_MARKER" 2>&1)
+DRY_RC=$?
+if [ $DRY_RC -eq 0 ] && [ ! -e "$DRY_MARKER" ]; then
+    echo "[PASS] Non-root --dry-run works and does not execute target command"
 else
-    echo "[FAIL] Out-of-range PID accepted"
+    rm -f "$DRY_MARKER"
+    echo "[FAIL] Non-root --dry-run failed (rc=$DRY_RC): $DRY_OUT"
     exit 1
 fi
 
@@ -334,6 +382,73 @@ if [ -n "$RULE_REMAINS" ]; then
     echo "[PASS] Stale cleanup preserves third-party policy routing rules"
 else
     echo "[FAIL] Stale cleanup deleted third-party policy routing rule"
+    exit 1
+fi
+
+# 27. POSIX getopt stop-at-command: target flags without '--' are not stolen by cproxy
+./cproxy -D ls -l -h > /dev/null 2>&1
+if [ $? -eq 0 ]; then
+    echo "[PASS] Target flags without '--' are preserved (POSIX option parsing)"
+else
+    echo "[FAIL] Target flags without '--' were consumed by cproxy"
+    exit 1
+fi
+
+# 28. Reject invalid mode/option combinations and empty --user
+./cproxy --mode tproxy --redirect-dns -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --redirect-dns rejected in tproxy mode"
+else
+    echo "[FAIL] --redirect-dns accepted in tproxy mode"
+    exit 1
+fi
+
+./cproxy --mode trace --override-dns 1.1.1.1 -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --override-dns rejected in trace mode"
+else
+    echo "[FAIL] --override-dns accepted in trace mode"
+    exit 1
+fi
+
+./cproxy --mode redirect --override-dns 2001:db8::1 -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] IPv6 --override-dns rejected in IPv4 redirect mode"
+else
+    echo "[FAIL] IPv6 --override-dns accepted in IPv4 redirect mode"
+    exit 1
+fi
+
+sudo ./cproxy -u "" -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] Empty --user rejected"
+else
+    echo "[FAIL] Empty --user accepted"
+    exit 1
+fi
+
+# 29. Strict bypass CIDR validation and canonicalization
+./cproxy -D --bypass "1.2.3.4/ 24" -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] Whitespace in bypass CIDR rejected"
+else
+    echo "[FAIL] Whitespace in bypass CIDR accepted"
+    exit 1
+fi
+
+./cproxy -D --bypass "1.2.3.4/+24" -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] Leading '+' in bypass CIDR rejected"
+else
+    echo "[FAIL] Leading '+' in bypass CIDR accepted"
+    exit 1
+fi
+
+CANON_OUT=$(./cproxy -D --bypass "1.2.3.4/0024" -- ls 2>&1)
+if [ $? -eq 0 ] && echo "$CANON_OUT" | grep -q "1.2.3.4/24"; then
+    echo "[PASS] Bypass CIDR canonicalized cleanly"
+else
+    echo "[FAIL] Bypass CIDR canonicalization failed: $CANON_OUT"
     exit 1
 fi
 

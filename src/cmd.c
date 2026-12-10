@@ -1,86 +1,117 @@
 #include "cproxy.h"
 
-static void exec_cmd(char *cmd_buf) {
-    char *argv_cmd[128];
-    int argc_cmd = 0;
-    char *p = cmd_buf;
-    while (*p && argc_cmd < 127) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-
-        if (*p == '\'') {
-            p++;
-            argv_cmd[argc_cmd++] = p;
-            while (*p && *p != '\'') p++;
-            if (*p == '\'') {
-                *p = '\0';
-                p++;
-            }
-        } else if (*p == '"') {
-            p++;
-            argv_cmd[argc_cmd++] = p;
-            while (*p && *p != '"') p++;
-            if (*p == '"') {
-                *p = '\0';
-                p++;
-            }
-        } else {
-            argv_cmd[argc_cmd++] = p;
-            while (*p && *p != ' ' && *p != '\t' && *p != '\'' && *p != '"') p++;
-            if (*p == ' ' || *p == '\t' || *p == '\'' || *p == '"') {
-                *p = '\0';
-                p++;
-            }
-        }
+void cmd_init(CmdBuf *cmd, const char *prog) {
+    cmd->argc = 0;
+    cmd->overflow = false;
+    cmd->argv[0] = NULL;
+    if (prog) {
+        cmd_add(cmd, prog);
     }
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '\0') {
-        fprintf(stderr, "Error: Command exceeds maximum argument limit (127)\n");
-        _exit(127);
-    }
-    argv_cmd[argc_cmd] = NULL;
-
-    if (argc_cmd > 0) {
-        execvp(argv_cmd[0], argv_cmd);
-    }
-    _exit(127);
 }
 
-int run_cmd_v(const char *fmt, va_list args, int silent) {
-    char cmd_buf[4096];
-    int n = vsnprintf(cmd_buf, sizeof(cmd_buf), fmt, args);
-    if (n < 0 || n >= (int)sizeof(cmd_buf)) {
-        if (!silent) log_error("Command too long");
+void cmd_add(CmdBuf *cmd, const char *arg) {
+    if (!arg) return;
+    if (cmd->argc >= CMD_MAX_ARGS - 1) {
+        cmd->overflow = true;
+        return;
+    }
+    cmd->argv[cmd->argc++] = arg;
+    cmd->argv[cmd->argc] = NULL;
+}
+
+void cmd_add2(CmdBuf *cmd, const char *arg1, const char *arg2) {
+    cmd_add(cmd, arg1);
+    cmd_add(cmd, arg2);
+}
+
+static void cmd_format_for_log(const CmdBuf *cmd, char *buf, size_t size) {
+    if (size == 0) return;
+    size_t pos = 0;
+    buf[0] = '\0';
+
+    for (int i = 0; i < cmd->argc; i++) {
+        const char *arg = cmd->argv[i];
+        bool needs_quote = (arg[0] == '\0');
+        for (const char *p = arg; *p; p++) {
+            if (*p == ' ' || *p == '\t' || *p == '\'' || *p == '"' || *p == '\\') {
+                needs_quote = true;
+                break;
+            }
+        }
+
+        if (i > 0 && pos < size - 1) {
+            buf[pos++] = ' ';
+        }
+        if (!needs_quote) {
+            int n = snprintf(buf + pos, size - pos, "%s", arg);
+            if (n < 0 || (size_t)n >= size - pos) {
+                pos = size - 1;
+                break;
+            }
+            pos += (size_t)n;
+        } else {
+            if (pos < size - 1) buf[pos++] = '\'';
+            for (const char *p = arg; *p && pos < size - 1; p++) {
+                if (*p == '\'') {
+                    int n = snprintf(buf + pos, size - pos, "'\\''");
+                    if (n < 0 || (size_t)n >= size - pos) {
+                        pos = size - 1;
+                        break;
+                    }
+                    pos += (size_t)n;
+                } else {
+                    buf[pos++] = *p;
+                }
+            }
+            if (pos < size - 1) buf[pos++] = '\'';
+        }
+    }
+    buf[pos] = '\0';
+}
+
+static void setup_privileged_child_env(void) {
+    // Reset signal mask so child processes aren't stuck with blocked signals
+    // (important when called from cleanup() which blocks all signals)
+    sigset_t empty;
+    sigemptyset(&empty);
+    sigprocmask(SIG_SETMASK, &empty, NULL);
+
+    if (setgid(getegid()) != 0) {
+        perror("setgid failed in child");
+    }
+    if (setuid(geteuid()) != 0) {
+        perror("setuid failed in child");
+    }
+
+    clearenv();
+    setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
+    setenv("LC_ALL", "C", 1);
+}
+
+static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
+    if (cmd->overflow || cmd->argc <= 0) {
+        if (!silent) log_error("Command argument list invalid or exceeded limit (%d)", CMD_MAX_ARGS - 1);
         return -1;
     }
 
+    char log_buf[4096];
+    bool need_log = (!is_probe && (g_ctx.verbose || g_ctx.dry_run));
     double start = 0;
-    if (g_ctx.verbose || g_ctx.dry_run) {
-        log_debug("Executing: %s", cmd_buf);
+
+    if (need_log) {
+        cmd_format_for_log(cmd, log_buf, sizeof(log_buf));
+        log_debug("Executing: %s", log_buf);
         if (g_ctx.dry_run) return 0;
         start = get_time_ms();
+    } else if (!is_probe && g_ctx.dry_run) {
+        return 0;
     }
 
     pid_t pid = fork();
     if (pid == 0) {
-        // Reset signal mask so child processes aren't stuck with blocked signals
-        // (important when called from cleanup() which blocks all signals)
-        sigset_t empty;
-        sigemptyset(&empty);
-        sigprocmask(SIG_SETMASK, &empty, NULL);
+        setup_privileged_child_env();
 
-        if (setgid(getegid()) != 0) {
-            perror("setgid failed in run_cmd");
-        }
-        if (setuid(geteuid()) != 0) {
-            perror("setuid failed in run_cmd");
-        }
-
-        clearenv();
-        setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
-        setenv("LC_ALL", "C", 1);
-
-        if (silent && !g_ctx.verbose) {
+        if ((silent && !g_ctx.verbose) || is_probe) {
             int devnull = open("/dev/null", O_WRONLY);
             if (devnull != -1) {
                 dup2(devnull, STDOUT_FILENO);
@@ -88,19 +119,19 @@ int run_cmd_v(const char *fmt, va_list args, int silent) {
                 close(devnull);
             }
         }
-        exec_cmd(cmd_buf);
+        execvp(cmd->argv[0], (char *const *)cmd->argv);
         _exit(127);
     } else if (pid > 0) {
         int status;
         while (waitpid(pid, &status, 0) == -1) {
             if (errno != EINTR) {
-                if (!silent || g_ctx.verbose) perror("waitpid failed");
+                if (!is_probe && (!silent || g_ctx.verbose)) perror("waitpid failed");
                 return -1;
             }
         }
 
         int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        if (g_ctx.verbose) {
+        if (!is_probe && g_ctx.verbose) {
             double end = get_time_ms();
             if (WIFEXITED(status)) {
                 log_debug("Command took %.2fms, exit code: %d", end - start, exit_code);
@@ -112,51 +143,59 @@ int run_cmd_v(const char *fmt, va_list args, int silent) {
         }
 
         if (exit_code != 0) {
-            if (!silent || g_ctx.verbose) {
+            if (!is_probe && (!silent || g_ctx.verbose)) {
+                if (!need_log) cmd_format_for_log(cmd, log_buf, sizeof(log_buf));
                 if (WIFEXITED(status)) {
-                    log_error("Command returned %d: %s", exit_code, cmd_buf);
+                    log_error("Command returned %d: %s", exit_code, log_buf);
                 } else if (WIFSIGNALED(status)) {
-                    log_error("Command killed by signal %d: %s", WTERMSIG(status), cmd_buf);
+                    log_error("Command killed by signal %d: %s", WTERMSIG(status), log_buf);
                 } else {
-                    log_error("Command failed: %s", cmd_buf);
+                    log_error("Command failed: %s", log_buf);
                 }
             }
             return -1;
         }
         return 0;
     } else {
-        if (!silent || g_ctx.verbose) perror("fork failed");
+        if (!is_probe && (!silent || g_ctx.verbose)) perror("fork failed");
         return -1;
     }
 }
 
-int run_cmd(const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    int res = run_cmd_v(fmt, args, 0);
-    va_end(args);
-    return res;
+int cmd_run(const CmdBuf *cmd, bool silent) {
+    return cmd_exec_internal(cmd, silent, false);
 }
 
-int run_cmd_silent(const char *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    int res = run_cmd_v(fmt, args, 1);
-    va_end(args);
-    return res;
+int cmd_probe(const CmdBuf *cmd) {
+    return cmd_exec_internal(cmd, true, true);
 }
 
-FILE *safe_popen(const char *cmd, pid_t *pid_out) {
-    int fd[2];
-    if (pipe2(fd, O_CLOEXEC) < 0) {
-        if (errno == ENOSYS) {
-            if (pipe(fd) < 0) return NULL;
-            fcntl(fd[0], F_SETFD, FD_CLOEXEC);
-            fcntl(fd[1], F_SETFD, FD_CLOEXEC);
-        } else {
-            return NULL;
-        }
+int cmd_run_args(bool silent, const char *prog, ...) {
+    CmdBuf cmd;
+    cmd_init(&cmd, prog);
+
+    va_list args;
+    va_start(args, prog);
+    const char *arg;
+    while ((arg = va_arg(args, const char *)) != NULL) {
+        cmd_add(&cmd, arg);
     }
+    va_end(args);
+
+    return cmd_run(&cmd, silent);
+}
+
+FILE *cmd_popen(const CmdBuf *cmd, pid_t *pid_out) {
+    *pid_out = -1;
+    if (cmd->overflow || cmd->argc <= 0) {
+        return NULL;
+    }
+
+    int fd[2];
+    if (create_cloexec_pipe(fd) < 0) {
+        return NULL;
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         close(fd[0]);
@@ -164,27 +203,21 @@ FILE *safe_popen(const char *cmd, pid_t *pid_out) {
         return NULL;
     }
     if (pid == 0) {
-        sigset_t empty;
-        sigemptyset(&empty);
-        sigprocmask(SIG_SETMASK, &empty, NULL);
+        setup_privileged_child_env();
 
         close(fd[0]);
         dup2(fd[1], STDOUT_FILENO);
         close(fd[1]);
 
-        if (setgid(getegid()) != 0) perror("setgid failed in safe_popen");
-        if (setuid(geteuid()) != 0) perror("setuid failed in safe_popen");
-
-        clearenv();
-        setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1);
-        setenv("LC_ALL", "C", 1);
-
-        char cmd_buf[4096];
-        if (snprintf(cmd_buf, sizeof(cmd_buf), "%s", cmd) >= (int)sizeof(cmd_buf)) {
-            fprintf(stderr, "Error: Command exceeds buffer size in safe_popen\n");
-            _exit(127);
+        if (!g_ctx.verbose) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull != -1) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
         }
-        exec_cmd(cmd_buf);
+
+        execvp(cmd->argv[0], (char *const *)cmd->argv);
         _exit(127);
     }
     close(fd[1]);
@@ -193,14 +226,13 @@ FILE *safe_popen(const char *cmd, pid_t *pid_out) {
         close(fd[0]);
         int status;
         while (waitpid(pid, &status, 0) == -1 && errno == EINTR);
-        *pid_out = -1;
         return NULL;
     }
     *pid_out = pid;
     return f;
 }
 
-void safe_pclose(FILE *fp, pid_t pid) {
+void cmd_pclose(FILE *fp, pid_t pid) {
     if (fp) fclose(fp);
     if (pid > 0) {
         int status;
@@ -208,4 +240,50 @@ void safe_pclose(FILE *fp, pid_t pid) {
             if (errno != EINTR) break;
         }
     }
+}
+
+int cmd_parse_iptables_rule(char *buf, const char **tokens, int max_tokens) {
+    int count = 0;
+    char *src = buf;
+    char *dst = buf;
+
+    while (*src) {
+        while (*src == ' ' || *src == '\t') src++;
+        if (!*src) break;
+
+        if (count >= max_tokens) {
+            return -1;
+        }
+        tokens[count++] = dst;
+
+        while (*src && *src != ' ' && *src != '\t') {
+            if (*src == '"') {
+                src++;
+                while (*src && *src != '"') {
+                    if (*src == '\\' && src[1]) {
+                        src++;
+                    }
+                    *dst++ = *src++;
+                }
+                if (*src == '"') src++;
+            } else if (*src == '\'') {
+                src++;
+                while (*src && *src != '\'') {
+                    *dst++ = *src++;
+                }
+                if (*src == '\'') src++;
+            } else if (*src == '\\' && src[1]) {
+                src++;
+                *dst++ = *src++;
+            } else {
+                *dst++ = *src++;
+            }
+        }
+
+        if (*src == ' ' || *src == '\t') {
+            src++;
+        }
+        *dst++ = '\0';
+    }
+    return count;
 }

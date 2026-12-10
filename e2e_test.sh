@@ -29,10 +29,13 @@ cleanup_test() {
     [ -n "$PROXY_PID" ] && sudo kill -- -$PROXY_PID 2>/dev/null
     [ -n "$SERVER_PID" ] && sudo kill -- -$SERVER_PID 2>/dev/null
     [ -n "$INNER_PROXY_PID" ] && sudo kill -- -$INNER_PROXY_PID 2>/dev/null
+    [ -n "$DIRECT_SERVER_PID" ] && kill -- -$DIRECT_SERVER_PID 2>/dev/null
     sudo pkill -f test_proxy.py 2>/dev/null
     sudo pkill -f test_server.py 2>/dev/null
     sudo pkill -f "cproxy --mode" 2>/dev/null
     sudo ./cproxy --clean > /dev/null 2>&1
+    sudo rm -f proxy.log proxy_inner.log test_server.py test_direct_server.py \
+        custom_hosts.test custom_resolv.test dummy_config.test
 }
 
 trap cleanup_test EXIT
@@ -190,8 +193,10 @@ EOF
     sleep 0.5
 }
 
-# Build first
-make clean && make
+# Build if needed
+if [ ! -f ./cproxy ]; then
+    make
+fi
 
 # Run tests
 run_test "redirect"

@@ -1,5 +1,5 @@
 CC ?= gcc
-CFLAGS ?= -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -D_GNU_SOURCE -Iinclude -fPIE
+CFLAGS ?= -std=gnu99 -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -D_GNU_SOURCE -Iinclude -fPIE
 CFLAGS += $(EXTRA_CFLAGS)
 LDFLAGS ?= -Wl,-z,relro,-z,now -pie
 LDFLAGS += $(EXTRA_LDFLAGS)
@@ -12,7 +12,7 @@ OBJS = $(SRCS:.c=.o)
 
 all: $(TARGET)
 
-debug: CFLAGS += -g -O0 -DDEBUG
+debug: CFLAGS += -U_FORTIFY_SOURCE -g -O0 -DDEBUG
 debug: clean all
 
 $(TARGET): $(OBJS)

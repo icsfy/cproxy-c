@@ -11,28 +11,39 @@
 #endif
 
 static int my_pidfd_open(pid_t pid, unsigned int flags) {
-    return syscall(SYS_pidfd_open, pid, flags);
+    return (int)syscall(SYS_pidfd_open, pid, flags);
 }
 
 void drop_privileges(void) {
     uid_t ruid = getuid();
     gid_t rgid = getgid();
 
-    char *sudo_user = getenv("SUDO_USER");
-    char *sudo_uid_str = getenv("SUDO_UID");
-    char *sudo_gid_str = getenv("SUDO_GID");
+    if (ruid != 0) {
+        // SetUID execution: strictly drop back to the real invoking user.
+        // Never trust SUDO_* or re-read /etc/group (initgroups would restore
+        // dropped supplementary groups), and preserve the caller's environment.
+        if (getegid() != rgid && setgid(rgid) != 0) {
+            perror("setgid failed");
+            _exit(1);
+        }
+        if (geteuid() != ruid && setuid(ruid) != 0) {
+            perror("setuid failed");
+            _exit(1);
+        }
+        return;
+    }
+
+    // Invoked as real root: drop to --user or SUDO_UID/SUDO_GID if present.
+    const char *sudo_user = getenv("SUDO_USER");
+    const char *sudo_uid_str = getenv("SUDO_UID");
+    const char *sudo_gid_str = getenv("SUDO_GID");
 
     uid_t target_uid = 0;
     gid_t target_gid = 0;
     struct passwd *pw = NULL;
+    bool should_switch = false;
 
-    if (ruid != 0) {
-        // SetUID execution: strictly drop to the real invoking user.
-        // Never trust SUDO_* or other environment variables in SetUID mode!
-        target_uid = ruid;
-        target_gid = rgid;
-        pw = getpwuid(target_uid);
-    } else if (g_ctx.run_as_user[0] != '\0') {
+    if (g_ctx.run_as_user[0] != '\0') {
         pw = getpwnam(g_ctx.run_as_user);
         if (!pw) {
             fprintf(stderr, "Error: User '%s' not found.\n", g_ctx.run_as_user);
@@ -40,55 +51,66 @@ void drop_privileges(void) {
         }
         target_uid = pw->pw_uid;
         target_gid = pw->pw_gid;
+        should_switch = true;
     } else if (sudo_user && sudo_uid_str && sudo_gid_str) {
-        target_uid = (uid_t)strtol(sudo_uid_str, NULL, 10);
-        target_gid = (gid_t)strtol(sudo_gid_str, NULL, 10);
+        const long max_id = (sizeof(long) > sizeof(unsigned int)) ? (long)(UINT_MAX - 1U) : LONG_MAX;
+        long parsed_uid = 0, parsed_gid = 0;
+        if (parse_strict_long(sudo_uid_str, 0, max_id, &parsed_uid) != 0 ||
+            parse_strict_long(sudo_gid_str, 0, max_id, &parsed_gid) != 0) {
+            fprintf(stderr, "Error: Invalid SUDO_UID/SUDO_GID values.\n");
+            _exit(1);
+        }
+        target_uid = (uid_t)parsed_uid;
+        target_gid = (gid_t)parsed_gid;
         pw = getpwuid(target_uid);
+        should_switch = true;
     }
 
-    if (target_uid != 0 || pw != NULL) {
-        if (pw) {
-            if (initgroups(pw->pw_name, target_gid) != 0) {
-                perror("initgroups failed");
-                _exit(1);
-            }
-        } else {
-            if (setgroups(1, &target_gid) != 0) {
-                perror("setgroups failed");
-                _exit(1);
-            }
-        }
-
-        if (setgid(target_gid) != 0) {
-            perror("setgid failed");
-            _exit(1);
-        }
-        if (setuid(target_uid) != 0) {
-            perror("setuid failed");
-            _exit(1);
-        }
-
-        if (pw) {
-            setenv("HOME", pw->pw_dir, 1);
-            setenv("USER", pw->pw_name, 1);
-            setenv("LOGNAME", pw->pw_name, 1);
-            if (pw->pw_shell && pw->pw_shell[0]) {
-                setenv("SHELL", pw->pw_shell, 1);
-            }
-
-            // Restore XDG_RUNTIME_DIR which is often stripped by sudo
-            // and required by many user-space Linux programs (DBus, PulseAudio, etc.)
-            char xdg_dir[64];
-            snprintf(xdg_dir, sizeof(xdg_dir), "/run/user/%u", target_uid);
-            setenv("XDG_RUNTIME_DIR", xdg_dir, 0); // 0 = don't overwrite if user passed it via sudo -E
-        }
-
-        // Unset SUDO_* variables so the child process doesn't behave unexpectedly
-        unsetenv("SUDO_USER");
-        unsetenv("SUDO_UID");
-        unsetenv("SUDO_GID");
-        unsetenv("SUDO_COMMAND");
+    if (!should_switch) {
+        return;
     }
+
+    if (pw) {
+        if (initgroups(pw->pw_name, target_gid) != 0) {
+            perror("initgroups failed");
+            _exit(1);
+        }
+    } else {
+        if (setgroups(1, &target_gid) != 0) {
+            perror("setgroups failed");
+            _exit(1);
+        }
+    }
+
+    if (setgid(target_gid) != 0) {
+        perror("setgid failed");
+        _exit(1);
+    }
+    if (setuid(target_uid) != 0) {
+        perror("setuid failed");
+        _exit(1);
+    }
+
+    if (pw) {
+        setenv("HOME", pw->pw_dir, 1);
+        setenv("USER", pw->pw_name, 1);
+        setenv("LOGNAME", pw->pw_name, 1);
+        if (pw->pw_shell && pw->pw_shell[0]) {
+            setenv("SHELL", pw->pw_shell, 1);
+        }
+
+        // Restore XDG_RUNTIME_DIR which is often stripped by sudo
+        // and required by many user-space Linux programs (DBus, PulseAudio, etc.)
+        char xdg_dir[64];
+        snprintf(xdg_dir, sizeof(xdg_dir), "/run/user/%u", target_uid);
+        setenv("XDG_RUNTIME_DIR", xdg_dir, 0); // 0 = don't overwrite if user passed it via sudo -E
+    }
+
+    // Unset SUDO_* variables so the child process doesn't behave unexpectedly
+    unsetenv("SUDO_USER");
+    unsetenv("SUDO_UID");
+    unsetenv("SUDO_GID");
+    unsetenv("SUDO_COMMAND");
 }
 
 int wait_for_process(pid_t pid) {
