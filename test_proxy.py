@@ -14,8 +14,8 @@ IP6T_SO_ORIGINAL_DST = 80
 
 def build_dns_response(query_data):
     """
-    Builds a simple DNS response. Points A queries to 1.2.3.4.
-    Returns empty successful response for AAAA to avoid delays.
+    Builds a simple DNS response. Points A queries to 1.2.3.4 and
+    AAAA queries to ::ffff:1.2.3.4 (IPv4-mapped IPv6).
     """
     if len(query_data) < 12: return b""
 
@@ -60,7 +60,7 @@ def start_udp_server(port):
             s.setsockopt(socket.IPPROTO_IPV6, 74, 1)
             s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
             s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
-        except:
+        except Exception:
             pass
         s.bind(('::', port))
         print(f"UDP server listening on port {port} (DNS Mock)...")
@@ -117,7 +117,16 @@ def start_udp_server(port):
     except Exception as e:
         print(f"UDP Server Error: {e}")
 
-def start_tproxy(port):
+def build_http_response(tag):
+    body = f"cproxy works! ({tag})".encode("utf-8")
+    return (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: text/plain\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        + body
+    )
+
+def start_tproxy(port, tag):
     """
     Starts a TProxy server for IPv4 and IPv6.
     """
@@ -134,20 +143,21 @@ def start_tproxy(port):
 
         s.bind(('::', port))
         s.listen(5)
-        print(f"TProxy server listening on port {port}...")
+        print(f"TProxy server listening on port {port} (tag={tag})...")
+        response = build_http_response(tag)
 
         while True:
             conn, addr = s.accept()
             orig_dst = conn.getsockname()
             print(f"Accepted TProxy connection from {addr} to original destination {orig_dst}")
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\ncproxy works!")
+            conn.sendall(response)
             conn.close()
     except KeyboardInterrupt:
         print("\nStopping TProxy server...")
     except Exception as e:
         print(f"Error: {e}")
 
-def start_redirect(port):
+def start_redirect(port, tag):
     """
     Starts a REDIRECT mode server.
     """
@@ -156,7 +166,8 @@ def start_redirect(port):
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(('0.0.0.0', port))
         s.listen(5)
-        print(f"Redirect server listening on port {port}...")
+        print(f"Redirect server listening on port {port} (tag={tag})...")
+        response = build_http_response(tag)
 
         while True:
             conn, addr = s.accept()
@@ -166,10 +177,10 @@ def start_redirect(port):
                 srv_port, srv_ip = struct.unpack("!2xH4s8x", dst)
                 orig_dst = (socket.inet_ntoa(srv_ip), srv_port)
                 print(f"Accepted Redirect connection from {addr} to original destination {orig_dst}")
-            except Exception as e:
+            except Exception:
                 print(f"Accepted connection from {addr} (original destination unknown)")
 
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\n\r\ncproxy works!")
+            conn.sendall(response)
             conn.close()
     except KeyboardInterrupt:
         print("\nStopping Redirect server...")
@@ -178,19 +189,20 @@ def start_redirect(port):
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python3 test_proxy.py <mode> <port>")
+        print("Usage: python3 test_proxy.py <mode> <port> [tag]")
         sys.exit(1)
 
     mode = sys.argv[1].lower()
     port = int(sys.argv[2])
+    tag = sys.argv[3] if len(sys.argv) >= 4 else f"port:{port}"
 
     udp_thread = threading.Thread(target=start_udp_server, args=(port,), daemon=True)
     udp_thread.start()
 
     if mode == "tproxy":
-        start_tproxy(port)
+        start_tproxy(port, tag)
     elif mode == "redirect":
-        start_redirect(port)
+        start_redirect(port, tag)
     else:
         print(f"Error: Unknown mode '{mode}'")
         sys.exit(1)

@@ -1,5 +1,11 @@
-cmake_minimum_required(VERSION 3.10)
-project(cproxy VERSION 1.4.0 LANGUAGES C)
+cmake_minimum_required(VERSION 3.13)
+
+# Extract version from include/cproxy.h (single source of truth)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/include/cproxy.h" _cproxy_ver_line
+     REGEX "^#define CPROXY_VERSION \"[0-9]+\\.[0-9]+\\.[0-9]+\"")
+string(REGEX REPLACE ".*\"([0-9]+\\.[0-9]+\\.[0-9]+)\".*" "\\1" CPROXY_VER "${_cproxy_ver_line}")
+
+project(cproxy VERSION ${CPROXY_VER} LANGUAGES C)
 
 # Prevent in-tree builds to safeguard the custom Makefile
 if(${CMAKE_SOURCE_DIR} STREQUAL ${CMAKE_BINARY_DIR})
@@ -8,22 +14,6 @@ endif()
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-
-# Hardening & Security Compilation Flags (matching Makefile)
-if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options(
-        -Wall -Wextra -Werror
-        $<$<NOT:$<CONFIG:Debug>>:-O2>
-        $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
-        -fstack-protector-strong
-        -D_GNU_SOURCE
-        -fPIE
-    )
-    add_link_options(
-        -Wl,-z,relro,-z,now
-        -pie
-    )
-endif()
 
 # Source files
 set(SOURCES
@@ -36,11 +26,26 @@ set(SOURCES
     src/proc.c
 )
 
-# Header search paths
-include_directories(include)
-
 # Executable target
 add_executable(cproxy ${SOURCES})
+
+target_include_directories(cproxy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(cproxy PRIVATE _GNU_SOURCE)
+
+# Hardening & Security Compilation Flags (matching Makefile)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(cproxy PRIVATE
+        -Wall -Wextra -Werror
+        $<$<NOT:$<CONFIG:Debug>>:-O2>
+        $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
+        -fstack-protector-strong
+        -fPIE
+    )
+    target_link_options(cproxy PRIVATE
+        -Wl,-z,relro,-z,now
+        -pie
+    )
+endif()
 
 # Installation
 install(TARGETS cproxy DESTINATION bin)

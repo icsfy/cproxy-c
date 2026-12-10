@@ -452,4 +452,90 @@ else
     exit 1
 fi
 
+# 30. --clean rejected when combined with a command or --pid
+sudo ./cproxy --clean -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --clean combined with command rejected"
+else
+    echo "[FAIL] --clean combined with command was accepted"
+    exit 1
+fi
+
+sudo ./cproxy --clean -i $$ > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --clean combined with --pid rejected"
+else
+    echo "[FAIL] --clean combined with --pid was accepted"
+    exit 1
+fi
+
+# 31. Non-existent --user rejected early in --dry-run
+sudo ./cproxy -D -u nonexistent_cproxy_user_xyz -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] Non-existent --user rejected early"
+else
+    echo "[FAIL] Non-existent --user was accepted in dry-run"
+    exit 1
+fi
+
+# 32. --mode trace honors -4 and -6 blocking
+TRACE4_OUT=$(./cproxy -D --mode trace -4 -- ls 2>&1)
+if [ $? -eq 0 ] && echo "$TRACE4_OUT" | grep -q "CP6_BLK_OUT_"; then
+    echo "[PASS] --mode trace -4 blocks IPv6"
+else
+    echo "[FAIL] --mode trace -4 did not emit IPv6 block chain: $TRACE4_OUT"
+    exit 1
+fi
+
+TRACE6_OUT=$(./cproxy -D --mode trace -6 -- ls 2>&1)
+if [ $? -eq 0 ] && echo "$TRACE6_OUT" | grep -q "CP_BLK_OUT_"; then
+    echo "[PASS] --mode trace -6 blocks IPv4"
+else
+    echo "[FAIL] --mode trace -6 did not emit IPv4 block chain: $TRACE6_OUT"
+    exit 1
+fi
+
+# 33. Verbose mode keeps wrapped command stdout pure and avoids spurious [ERROR] logs
+VERBOSE_ERR_FILE=$(mktemp)
+VERBOSE_OUT=$(sudo ./cproxy -V --mode redirect --port 1080 -- echo "clean_stdout_only" 2>"$VERBOSE_ERR_FILE")
+VERBOSE_RC=$?
+VERBOSE_ERR=$(cat "$VERBOSE_ERR_FILE")
+rm -f "$VERBOSE_ERR_FILE"
+if [ $VERBOSE_RC -eq 0 ] && [ "$VERBOSE_OUT" = "clean_stdout_only" ] && ! echo "$VERBOSE_ERR" | grep -q "\[ERROR\]"; then
+    echo "[PASS] Verbose mode keeps stdout clean and avoids spurious [ERROR] logs"
+else
+    echo "[FAIL] Verbose mode check failed (rc=$VERBOSE_RC, out='$VERBOSE_OUT', err='$VERBOSE_ERR')"
+    exit 1
+fi
+
+# 34. --dns-port without --redirect-dns emits warning
+DNSPORT_WARN=$(./cproxy -D --mode redirect --dns-port 1053 -- ls 2>&1)
+if echo "$DNSPORT_WARN" | grep -q "Warning: --dns-port has no effect"; then
+    echo "[PASS] Unused --dns-port emits warning"
+else
+    echo "[FAIL] Unused --dns-port did not emit warning: $DNSPORT_WARN"
+    exit 1
+fi
+
+# 35. Excessive --bypass rule count rejected
+MANY_BYPASS=$(python3 -c 'print(",".join(f"10.0.{i//256}.{i%256}" for i in range(1030)))')
+./cproxy -D --bypass "$MANY_BYPASS" -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] Excessive --bypass rule count rejected"
+else
+    echo "[FAIL] Excessive --bypass rule count was accepted"
+    exit 1
+fi
+
+# 36. SIGPIPE resilience when downstream pipe closes early (cproxy completes cleanup and returns child status)
+sudo ./cproxy -V --mode redirect --port 1080 -- true 2>&1 | head -n 1 > /dev/null
+PIPE_RC=${PIPESTATUS[0]}
+LEAKED_PIPE_CHAINS=$(sudo iptables -w -t nat -S 2>/dev/null | grep -E '^-N CP_' || true)
+if [ $PIPE_RC -eq 0 ] && [ -z "$LEAKED_PIPE_CHAINS" ]; then
+    echo "[PASS] SIGPIPE handled gracefully without crashing cproxy or leaking rules"
+else
+    echo "[FAIL] cproxy failed SIGPIPE resilience check (rc=$PIPE_RC, leaked='$LEAKED_PIPE_CHAINS')"
+    exit 1
+fi
+
 echo "All basic tests passed!"

@@ -27,9 +27,25 @@
 #define TPROXY_MARK_OFFSET 10000
 #define MAX_LINUX_PID 4194304
 #define CMD_MAX_ARGS 64
+#define MAX_BYPASS_RULES 1024
 
 enum Mode { MODE_REDIRECT, MODE_TPROXY, MODE_TRACE, MODE_DIRECT };
 enum ParseResult { PARSE_OK = 0, PARSE_EXIT = 1, PARSE_ERR = -1 };
+
+enum {
+    RES_V4_RD       = 1U << 0,
+    RES_V6_RD       = 1U << 1,
+    RES_V4_BLK      = 1U << 2,
+    RES_V6_BLK      = 1U << 3,
+    RES_V4_TP       = 1U << 4,
+    RES_V6_TP       = 1U << 5,
+    RES_V4_TP_ROUTE = 1U << 6,
+    RES_V6_TP_ROUTE = 1U << 7,
+    RES_V4_DNS      = 1U << 8,
+    RES_V6_DNS      = 1U << 9,
+    RES_V4_TR       = 1U << 10,
+    RES_V6_TR       = 1U << 11,
+};
 
 #if defined(__GNUC__) || defined(__clang__)
 #define PRINTF_FORMAT(fmt_idx, args_idx) __attribute__((format(printf, fmt_idx, args_idx)))
@@ -64,6 +80,7 @@ typedef struct {
     char *bypass_str;
     BypassRule *bypass_rules;
     int bypass_count;
+    pid_t instance_pid;
     pid_t target_pid;
     bool is_attaching;
     bool verbose;
@@ -90,23 +107,14 @@ typedef struct {
     int mount_capacity;
     bool ipv4_only;
     bool ipv6_only;
-    // Exact tracking of iptables/routing resources created for precise cleanup
-    bool created_v4_rd;
-    bool created_v6_rd;
-    bool created_v4_blk;
-    bool created_v6_blk;
-    bool created_v4_tp;
-    bool created_v6_tp;
-    bool created_v4_tp_route;
-    bool created_v6_tp_route;
-    bool created_v4_dns;
-    bool created_v6_dns;
-    bool created_v4_tr;
-    bool created_v6_tr;
+    bool dns_port_explicit;
+    // Bitmask of iptables/routing resources created for precise cleanup
+    uint32_t created_resources;
 } Context;
 
 extern Context g_ctx;
 extern volatile sig_atomic_t g_keep_running;
+extern volatile sig_atomic_t g_term_sig;
 
 void init_context(Context *ctx);
 
@@ -143,6 +151,8 @@ int parse_strict_long(const char *str, long min_val, long max_val, long *out);
 uint32_t get_cgroup_v1_classid(pid_t pid);
 int is_valid_ipv4(const char *ip);
 int is_valid_ipv6(const char *ip);
+bool is_loopback_ip(const char *ip);
+bool has_loopback_nameserver(void);
 int is_valid_bypass_str(const char *str);
 int is_pid_alive(pid_t pid);
 int parse_bypass_rules(Context *ctx);
@@ -161,7 +171,7 @@ void cleanup_cgroup(void);
 void cleanup_stale_cgroups(void);
 
 // Iptables
-int setup_iptables(pid_t pid);
+int setup_iptables(void);
 void cleanup_iptables(void);
 void cleanup_stale_iptables(void);
 

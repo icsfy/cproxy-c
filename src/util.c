@@ -12,7 +12,11 @@ void log_msg(LogLevel level, const char *fmt, ...) {
         default:              prefix = "[LOG]   "; break;
     }
 
-    FILE *out = (level == LOG_LEVEL_ERROR || level == LOG_LEVEL_WARN) ? stderr : stdout;
+    // Keep wrapped command stdout clean during normal/verbose execution while
+    // allowing --dry-run and --clean informational output on stdout.
+    bool to_stderr = (level == LOG_LEVEL_ERROR || level == LOG_LEVEL_WARN) ||
+                     (!g_ctx.dry_run && !g_ctx.clean_stale);
+    FILE *out = to_stderr ? stderr : stdout;
     fprintf(out, "%s", prefix);
     va_list args;
     va_start(args, fmt);
@@ -71,8 +75,15 @@ int open_safe_mount_file(const char *path, const char *label, char **resolved_ou
     bool dropped_eff = false;
 
     if (getuid() != orig_euid || getgid() != orig_egid) {
-        if (setegid(getgid()) != 0 || seteuid(getuid()) != 0) {
-            fprintf(stderr, "Error: Failed to drop effective privileges while checking %s file\n", label);
+        if (setegid(getgid()) != 0) {
+            fprintf(stderr, "Error: Failed to drop effective group privileges while checking %s file\n", label);
+            return -1;
+        }
+        if (seteuid(getuid()) != 0) {
+            if (setegid(orig_egid) != 0) {
+                fprintf(stderr, "Error: Failed to restore effective group privileges\n");
+            }
+            fprintf(stderr, "Error: Failed to drop effective user privileges while checking %s file\n", label);
             return -1;
         }
         dropped_eff = true;
@@ -154,6 +165,46 @@ int is_valid_ipv6(const char *ip) {
     if (!ip) return 0;
     struct in6_addr addr;
     return inet_pton(AF_INET6, ip, &addr) == 1;
+}
+
+bool is_loopback_ip(const char *ip) {
+    if (!ip) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, ip, &v4) == 1) {
+        return (ntohl(v4.s_addr) & 0xFF000000U) == 0x7F000000U;
+    }
+    struct in6_addr v6;
+    if (inet_pton(AF_INET6, ip, &v6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&v6) != 0;
+    }
+    return false;
+}
+
+bool has_loopback_nameserver(void) {
+    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (!f) return false;
+    bool found = false;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "nameserver", 10) != 0) continue;
+        p += 10;
+        if (*p != ' ' && *p != '\t') continue;
+        while (*p == ' ' || *p == '\t') p++;
+        char ip[64];
+        size_t i = 0;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '#' && i < sizeof(ip) - 1) {
+            ip[i++] = *p++;
+        }
+        ip[i] = '\0';
+        if (is_loopback_ip(ip)) {
+            found = true;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
 }
 
 int is_pid_alive(pid_t pid) {
@@ -248,10 +299,16 @@ int is_valid_bypass_str(const char *str) {
     if (!copy) return 0;
 
     int valid = 1;
+    int rule_count = 0;
     char *saveptr = NULL;
     char *token = strtok_r(copy, ",", &saveptr);
     while (token != NULL) {
-        if (parse_single_bypass_token(token, NULL) < 0) {
+        int rc = parse_single_bypass_token(token, NULL);
+        if (rc < 0) {
+            valid = 0;
+            break;
+        }
+        if (rc > 0 && ++rule_count > MAX_BYPASS_RULES) {
             valid = 0;
             break;
         }
@@ -283,6 +340,12 @@ int parse_bypass_rules(Context *ctx) {
             return -1;
         }
         if (rc > 0) {
+            if (count >= MAX_BYPASS_RULES) {
+                free(rules);
+                free(copy);
+                log_error("Too many --bypass rules (maximum %d)", MAX_BYPASS_RULES);
+                return -1;
+            }
             if (count >= capacity) {
                 int new_cap = (capacity == 0) ? 8 : capacity * 2;
                 BypassRule *tmp = realloc(rules, (size_t)new_cap * sizeof(BypassRule));
@@ -390,13 +453,18 @@ int check_dependencies(void) {
         return -1;
     }
 
-    if (g_ctx.ipv6_only) {
+    bool need_v6_required = g_ctx.ipv6_only ||
+                            (g_ctx.has_override_dns && is_valid_ipv6(g_ctx.override_dns));
+
+    if (need_v6_required) {
         if (!has_ipv6_kernel()) {
-            log_error("IPv6 support requested (--ipv6-only) but IPv6 is disabled in the kernel.");
+            log_error("IPv6 support required (%s) but IPv6 is disabled in the kernel.",
+                      g_ctx.ipv6_only ? "--ipv6-only" : "--override-dns");
             return -1;
         }
         if (!has_ip6tables()) {
-            log_error("'ip6tables' command not found, but --ipv6-only was requested.");
+            log_error("'ip6tables' command not found, but IPv6 support is required (%s).",
+                      g_ctx.ipv6_only ? "--ipv6-only" : "--override-dns");
             return -1;
         }
     } else if (has_ipv6_kernel() && !has_ip6tables()) {

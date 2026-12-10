@@ -1,8 +1,9 @@
 CC ?= gcc
-CFLAGS ?= -std=gnu99 -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 -D_GNU_SOURCE -Iinclude -fPIE
-CFLAGS += $(EXTRA_CFLAGS)
+CPPFLAGS += -D_GNU_SOURCE -Iinclude
+CFLAGS ?= -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
+ALL_CFLAGS = -std=gnu99 -Wall -Wextra -Werror -fPIE $(CFLAGS) $(EXTRA_CFLAGS)
 LDFLAGS ?= -Wl,-z,relro,-z,now -pie
-LDFLAGS += $(EXTRA_LDFLAGS)
+ALL_LDFLAGS = $(LDFLAGS) $(EXTRA_LDFLAGS)
 PREFIX ?= /usr/local
 BINDIR = $(PREFIX)/bin
 
@@ -12,14 +13,15 @@ OBJS = $(SRCS:.c=.o)
 
 all: $(TARGET)
 
-debug: CFLAGS += -U_FORTIFY_SOURCE -g -O0 -DDEBUG
-debug: clean all
+debug:
+	$(MAKE) clean
+	$(MAKE) EXTRA_CFLAGS="-U_FORTIFY_SOURCE -g -O0 -DDEBUG" all
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $(TARGET) $(OBJS) $(LDFLAGS)
+	$(CC) $(ALL_CFLAGS) -o $(TARGET) $(OBJS) $(ALL_LDFLAGS)
 
 %.o: %.c include/cproxy.h
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -c $< -o $@
 
 test: $(TARGET)
 	./test.sh

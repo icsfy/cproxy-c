@@ -6,17 +6,32 @@
 Context g_ctx;
 
 volatile sig_atomic_t g_keep_running = 1;
+volatile sig_atomic_t g_term_sig = 0;
 
 void init_context(Context *ctx) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->port = 1080;
     ctx->mode = MODE_REDIRECT;
+    ctx->instance_pid = getpid();
     ctx->invoked_as_setuid = (getuid() != 0);
 }
 
 static void sig_handler(int sig) {
-    (void)sig;
+    if (g_term_sig == 0) g_term_sig = sig;
     g_keep_running = 0;
+}
+
+static void set_process_title(char *argv0, size_t argv_len, const char *comm_name, const char *title) {
+    prctl(PR_SET_NAME, comm_name, 0, 0, 0);
+    if (!argv0 || argv_len == 0) return;
+
+    size_t new_len = strlen(title);
+    size_t copy_len = new_len < argv_len - 1 ? new_len : argv_len - 1;
+    memcpy(argv0, title, copy_len);
+    argv0[copy_len] = '\0';
+    if (argv_len > copy_len + 1) {
+        memset(argv0 + copy_len + 1, 0, argv_len - copy_len - 1);
+    }
 }
 
 void do_clean_stale(void) {
@@ -134,6 +149,13 @@ int main(int argc, char *argv[]) {
     init_context(&g_ctx);
     atexit(cleanup);
 
+    // Ignore SIGPIPE in cproxy so closed stdout/sync pipes never bypass atexit(cleanup).
+    // Original disposition is saved and restored in the target child before execvp().
+    struct sigaction sa_pipe_ign, old_pipe;
+    memset(&sa_pipe_ign, 0, sizeof(sa_pipe_ign));
+    sa_pipe_ign.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa_pipe_ign, &old_pipe);
+
     bool contiguous = true;
     for (int i = 0; i < argc - 1; i++) {
         if ((uintptr_t)(argv[i] + strlen(argv[i]) + 1) != (uintptr_t)argv[i + 1]) {
@@ -178,25 +200,6 @@ int main(int argc, char *argv[]) {
         target_argv[target_argc] = NULL;
     }
 
-    if (target_argc > 0) {
-        char new_title[256];
-        snprintf(new_title, sizeof(new_title), "cproxy: %s", target_argv[0]);
-        prctl(PR_SET_NAME, "cproxy", 0, 0, 0);
-
-        size_t new_len = strlen(new_title);
-        if (argv_len > 0) {
-            size_t copy_len = new_len < argv_len - 1 ? new_len : argv_len - 1;
-            memcpy(argv[0], new_title, copy_len);
-            argv[0][copy_len] = '\0';
-
-            if (argv_len > copy_len + 1) {
-                memset(argv[0] + copy_len + 1, 0, argv_len - copy_len - 1);
-            }
-        }
-    } else {
-        prctl(PR_SET_NAME, "cproxy-attach", 0, 0, 0);
-    }
-
     if (!g_ctx.dry_run && geteuid() != 0) {
         log_error("cproxy must be run as root (use sudo)");
         return 1;
@@ -215,6 +218,17 @@ int main(int argc, char *argv[]) {
     if (is_attaching && check_process_ownership(g_ctx.target_pid) != 0) {
         g_ctx.target_pid = 0;
         return 1;
+    }
+
+    if (!g_ctx.dry_run) {
+        char new_title[256];
+        if (is_attaching) {
+            snprintf(new_title, sizeof(new_title), "cproxy-attach: %d", g_ctx.target_pid);
+            set_process_title(argv[0], argv_len, "cproxy-attach", new_title);
+        } else if (target_argc > 0) {
+            snprintf(new_title, sizeof(new_title), "cproxy: %s", target_argv[0]);
+            set_process_title(argv[0], argv_len, "cproxy", new_title);
+        }
     }
 
     if (g_ctx.verbose) {
@@ -237,7 +251,7 @@ int main(int argc, char *argv[]) {
             log_info("Network: Dual-stack (IPv4 + IPv6)");
         if (g_ctx.mode == MODE_REDIRECT)
             log_info("Redirect DNS: %s", g_ctx.redirect_dns ? "on" : "off");
-        if (g_ctx.bypass_str) log_info("Bypass: %s", g_ctx.bypass_str);
+        if (g_ctx.bypass_str && g_ctx.bypass_str[0]) log_info("Bypass: %s", g_ctx.bypass_str);
         if (g_ctx.override_dns[0])
             log_info("Override DNS: %s", g_ctx.override_dns);
     }
@@ -254,23 +268,32 @@ int main(int argc, char *argv[]) {
         log_warn("No --override-dns provided. DNS queries to local stub resolvers (e.g., 127.0.0.53) will bypass the proxy and LEAK.");
     }
 
+    if (g_ctx.has_override_dns && !g_ctx.has_custom_resolvconf &&
+        (g_ctx.mode == MODE_DIRECT || g_ctx.mode == MODE_REDIRECT) &&
+        !is_loopback_ip(g_ctx.override_dns) && has_loopback_nameserver()) {
+        log_warn("Host /etc/resolv.conf uses a loopback stub resolver (e.g., 127.0.0.53). "
+                 "In %s mode, DNAT --override-dns to %s cannot reroute loopback-sourced DNS packets "
+                 "when route_localnet=0; use --resolvconf instead.",
+                 g_ctx.mode == MODE_DIRECT ? "direct" : "redirect", g_ctx.override_dns);
+    }
+
     if (g_ctx.dry_run) {
-        pid_t dry_pid = is_attaching ? g_ctx.target_pid : getpid();
+        pid_t dry_pid = is_attaching ? g_ctx.target_pid : g_ctx.instance_pid;
         g_ctx.target_pid = dry_pid;
-        if (setup_cgroup(dry_pid) != 0 || setup_iptables(dry_pid) != 0) {
+        if (setup_cgroup(dry_pid) != 0 || setup_iptables() != 0) {
             return 1;
         }
         log_dry_run_plan(is_attaching, target_argv, target_argc);
         return 0;
     }
 
-    struct sigaction sa;
+    struct sigaction sa, old_term, old_hup, old_quit;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = sig_handler;
     sa.sa_flags = 0; // Disable SA_RESTART so waitpid/poll can be interrupted by signals
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGHUP, &sa, NULL);
-    sigaction(SIGQUIT, &sa, NULL);
+    sigaction(SIGTERM, &sa, &old_term);
+    sigaction(SIGHUP, &sa, &old_hup);
+    sigaction(SIGQUIT, &sa, &old_quit);
 
     sigset_t mask, oldmask;
     if (is_attaching) {
@@ -297,6 +320,11 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         if (child_pid == 0) {
+            // Restore original signal dispositions and mask before waiting/execing.
+            sigaction(SIGTERM, &old_term, NULL);
+            sigaction(SIGHUP, &old_hup, NULL);
+            sigaction(SIGQUIT, &old_quit, NULL);
+            sigaction(SIGPIPE, &old_pipe, NULL);
             sigprocmask(SIG_SETMASK, &oldmask, NULL);
             close(pipefd[1]);
             char sync_buf;
@@ -379,9 +407,9 @@ int main(int argc, char *argv[]) {
     }
 
     pid_t process_to_proxy = is_attaching ? g_ctx.target_pid : child_pid;
-    g_ctx.target_pid = process_to_proxy; // Ensure cleanup knows which PID to use
+    g_ctx.target_pid = process_to_proxy;
 
-    if (setup_cgroup(process_to_proxy) != 0 || setup_iptables(process_to_proxy) != 0) {
+    if (setup_cgroup(process_to_proxy) != 0 || setup_iptables() != 0) {
         if (!is_attaching) {
             close(pipefd[1]);
             if (child_pid > 0) {
@@ -394,6 +422,9 @@ int main(int argc, char *argv[]) {
     }
 
     if (is_attaching) {
+        if (!g_keep_running) {
+            return g_term_sig ? (128 + (int)g_term_sig) : 130;
+        }
         if (g_ctx.mode == MODE_DIRECT) {
             printf("Monitoring PID %d in direct mode. Press Ctrl+C to stop...\n", g_ctx.target_pid);
         } else {
@@ -401,11 +432,21 @@ int main(int argc, char *argv[]) {
         }
         fflush(stdout);
         wait_for_process(g_ctx.target_pid);
-        return g_keep_running ? 0 : 130;
+        return g_keep_running ? 0 : (g_term_sig ? (128 + (int)g_term_sig) : 130);
     } else {
+        if (!g_keep_running) {
+            // Terminated before launching target: close pipe so child exits without execvp().
+            close(pipefd[1]);
+            int status;
+            while (waitpid(child_pid, &status, 0) == -1 && errno == EINTR);
+            return g_term_sig ? (128 + (int)g_term_sig) : 143;
+        }
+
         ssize_t nwritten;
         while ((nwritten = write(pipefd[1], "A", 1)) == -1 && errno == EINTR);
-        if (nwritten != 1) perror("Sync failed");
+        if (nwritten != 1) {
+            log_warn("Child sync pipe write failed: %s", strerror(errno));
+        }
         close(pipefd[1]);
 
         int status = 0;
@@ -450,7 +491,7 @@ int main(int argc, char *argv[]) {
         }
 
         if (!child_reaped) {
-            return g_keep_running ? 1 : 143;
+            return g_keep_running ? 1 : (g_term_sig ? (128 + (int)g_term_sig) : 143);
         }
         return WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
     }

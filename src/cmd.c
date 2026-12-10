@@ -88,6 +88,16 @@ static void setup_privileged_child_env(void) {
     setenv("LC_ALL", "C", 1);
 }
 
+static void redirect_stdin_devnull(void) {
+    int devnull_in = open("/dev/null", O_RDONLY);
+    if (devnull_in != -1) {
+        if (devnull_in != STDIN_FILENO) {
+            dup2(devnull_in, STDIN_FILENO);
+            close(devnull_in);
+        }
+    }
+}
+
 static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
     if (cmd->overflow || cmd->argc <= 0) {
         if (!silent) log_error("Command argument list invalid or exceeded limit (%d)", CMD_MAX_ARGS - 1);
@@ -110,13 +120,14 @@ static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
     pid_t pid = fork();
     if (pid == 0) {
         setup_privileged_child_env();
+        redirect_stdin_devnull();
 
         if ((silent && !g_ctx.verbose) || is_probe) {
             int devnull = open("/dev/null", O_WRONLY);
             if (devnull != -1) {
                 dup2(devnull, STDOUT_FILENO);
                 dup2(devnull, STDERR_FILENO);
-                close(devnull);
+                if (devnull > STDERR_FILENO) close(devnull);
             }
         }
         execvp(cmd->argv[0], (char *const *)cmd->argv);
@@ -144,13 +155,14 @@ static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
 
         if (exit_code != 0) {
             if (!is_probe && (!silent || g_ctx.verbose)) {
+                LogLevel lvl = silent ? LOG_LEVEL_DEBUG : LOG_LEVEL_ERROR;
                 if (!need_log) cmd_format_for_log(cmd, log_buf, sizeof(log_buf));
                 if (WIFEXITED(status)) {
-                    log_error("Command returned %d: %s", exit_code, log_buf);
+                    log_msg(lvl, "Command returned %d: %s", exit_code, log_buf);
                 } else if (WIFSIGNALED(status)) {
-                    log_error("Command killed by signal %d: %s", WTERMSIG(status), log_buf);
+                    log_msg(lvl, "Command killed by signal %d: %s", WTERMSIG(status), log_buf);
                 } else {
-                    log_error("Command failed: %s", log_buf);
+                    log_msg(lvl, "Command failed: %s", log_buf);
                 }
             }
             return -1;
@@ -205,15 +217,22 @@ FILE *cmd_popen(const CmdBuf *cmd, pid_t *pid_out) {
     if (pid == 0) {
         setup_privileged_child_env();
 
-        close(fd[0]);
-        dup2(fd[1], STDOUT_FILENO);
-        close(fd[1]);
+        if (fd[0] != STDOUT_FILENO) close(fd[0]);
+        if (fd[1] != STDOUT_FILENO) {
+            dup2(fd[1], STDOUT_FILENO);
+            close(fd[1]);
+        } else {
+            fcntl(STDOUT_FILENO, F_SETFD, 0);
+        }
+        redirect_stdin_devnull();
 
         if (!g_ctx.verbose) {
             int devnull = open("/dev/null", O_WRONLY);
             if (devnull != -1) {
-                dup2(devnull, STDERR_FILENO);
-                close(devnull);
+                if (devnull != STDERR_FILENO) {
+                    dup2(devnull, STDERR_FILENO);
+                    close(devnull);
+                }
             }
         }
 

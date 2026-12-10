@@ -182,7 +182,8 @@ int setup_cgroup(pid_t pid) {
         g_ctx.orig_cgroup_path[0] = '\0';
     }
 
-    if (snprintf(g_ctx.cgroup_path, sizeof(g_ctx.cgroup_path), "%s%s/cproxy-%d", g_ctx.cg_base, rp, pid) >= (int)sizeof(g_ctx.cgroup_path)) {
+    if (snprintf(g_ctx.cgroup_path, sizeof(g_ctx.cgroup_path), "%s%s/cproxy-%d",
+                 g_ctx.cg_base, rp, g_ctx.instance_pid) >= (int)sizeof(g_ctx.cgroup_path)) {
         log_error("Cgroup path too long");
         return -1;
     }
@@ -202,17 +203,18 @@ int setup_cgroup(pid_t pid) {
     }
     g_ctx.cgroup_created = true;
 
-    if (add_pid_to_cgroup(pid, g_ctx.cgroup_path) != 0) {
-        perror("Failed to add PID to cgroup");
-        return -1;
-    }
-
     if (!g_ctx.is_v2) {
-        uint32_t classid = get_cgroup_v1_classid(pid);
+        // Configure classid before moving PID so newly created sockets are tagged immediately.
+        uint32_t classid = get_cgroup_v1_classid(g_ctx.instance_pid);
         if (write_cg_file("net_cls.classid", "0x%08x\n", classid) != 0) {
             log_error("Failed to set net_cls.classid (refusing to continue with unproxied traffic)");
             return -1;
         }
+    }
+
+    if (add_pid_to_cgroup(pid, g_ctx.cgroup_path) != 0) {
+        perror("Failed to add PID to cgroup");
+        return -1;
     }
     return 0;
 }
@@ -293,12 +295,21 @@ void cleanup_cgroup(void) {
         move_pids_to_parent(g_ctx.cgroup_path, restore_path);
     }
 
-    int rmdir_retries = 10;
-    while (rmdir(g_ctx.cgroup_path) != 0 && errno == EBUSY && rmdir_retries-- > 0) {
-        usleep(20000);
+    int rc = -1;
+    int saved_errno = 0;
+    for (int attempt = 0; attempt <= 10; attempt++) {
+        rc = rmdir(g_ctx.cgroup_path);
+        if (rc == 0) break;
+        saved_errno = errno;
+        if (saved_errno == ENOENT) {
+            rc = 0;
+            break;
+        }
+        if (saved_errno != EBUSY) break;
+        if (attempt < 10) usleep(20000);
     }
-    if (access(g_ctx.cgroup_path, F_OK) == 0) {
-        if (g_ctx.verbose) log_warn("rmdir '%s' failed: %s", g_ctx.cgroup_path, strerror(errno));
+    if (rc != 0 && g_ctx.verbose) {
+        log_warn("rmdir '%s' failed: %s", g_ctx.cgroup_path, strerror(saved_errno));
     }
     g_ctx.cgroup_created = false;
 }
@@ -315,8 +326,8 @@ static void cleanup_stale_cgroups_recursive(const char *base_path, int depth) {
             continue;
         }
 
-        char path[PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s/%s", base_path, entry->d_name) >= (int)sizeof(path)) {
+        char *path = NULL;
+        if (asprintf(&path, "%s/%s", base_path, entry->d_name) == -1) {
             continue;
         }
 
@@ -329,7 +340,10 @@ static void cleanup_stale_cgroups_recursive(const char *base_path, int depth) {
                 is_dir = true;
             }
         }
-        if (!is_dir) continue;
+        if (!is_dir) {
+            free(path);
+            continue;
+        }
 
         // Depth-first traversal so nested cproxy-* cgroups are cleaned before parents
         cleanup_stale_cgroups_recursive(path, depth + 1);
@@ -337,29 +351,46 @@ static void cleanup_stale_cgroups_recursive(const char *base_path, int depth) {
         if (strncmp(entry->d_name, "cproxy-", 7) == 0) {
             long parsed_pid = 0;
             if (parse_strict_long(entry->d_name + 7, 1, MAX_LINUX_PID, &parsed_pid) != 0) {
+                free(path);
                 continue;
             }
             if (!is_pid_alive((pid_t)parsed_pid)) {
                 if (g_ctx.dry_run) {
                     log_info("[DRY-RUN] Would remove stale cgroup: %s", path);
+                    free(path);
                     continue;
                 }
 
-                move_pids_to_parent(path, base_path);
+                // Prefer migrating processes back to parent (safe for crashed attach-mode daemons)
+                // before falling back to killing stuck orphans.
+                int rc = -1;
+                for (int attempt = 0; attempt < 5; attempt++) {
+                    move_pids_to_parent(path, base_path);
+                    rc = rmdir(path);
+                    if (rc == 0 || errno == ENOENT) {
+                        rc = 0;
+                        break;
+                    }
+                    if (errno != EBUSY) break;
+                    usleep(20000);
+                }
 
-                if (rmdir(path) != 0 && errno != ENOENT) {
-                    // Kill any lingering orphaned processes inside the stale cgroup
+                if (rc != 0) {
                     kill_cgroup_processes_at(path);
                     usleep(30000);
                     move_pids_to_parent(path, base_path);
-                    rmdir(path);
+                    rc = rmdir(path);
+                    if (rc != 0 && errno == ENOENT) rc = 0;
                 }
 
-                if (access(path, F_OK) != 0) {
+                if (rc == 0) {
                     log_info("Removed stale cgroup: %s", path);
+                } else {
+                    log_warn("Failed to remove stale cgroup '%s': %s", path, strerror(errno));
                 }
             }
         }
+        free(path);
     }
     closedir(dir);
 }

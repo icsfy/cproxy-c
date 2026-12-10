@@ -19,15 +19,15 @@ void drop_privileges(void) {
     gid_t rgid = getgid();
 
     if (ruid != 0) {
-        // SetUID execution: strictly drop back to the real invoking user.
-        // Never trust SUDO_* or re-read /etc/group (initgroups would restore
-        // dropped supplementary groups), and preserve the caller's environment.
-        if (getegid() != rgid && setgid(rgid) != 0) {
-            perror("setgid failed");
+        // SetUID execution: strictly drop real, effective, and saved IDs back to the
+        // invoking user. Never trust SUDO_* or re-read /etc/group (initgroups would
+        // restore dropped supplementary groups), and preserve the caller's environment.
+        if (setresgid(rgid, rgid, rgid) != 0) {
+            perror("setresgid failed");
             _exit(1);
         }
-        if (geteuid() != ruid && setuid(ruid) != 0) {
-            perror("setuid failed");
+        if (setresuid(ruid, ruid, ruid) != 0) {
+            perror("setresuid failed");
             _exit(1);
         }
         return;
@@ -100,10 +100,20 @@ void drop_privileges(void) {
         }
 
         // Restore XDG_RUNTIME_DIR which is often stripped by sudo
-        // and required by many user-space Linux programs (DBus, PulseAudio, etc.)
+        // and required by many user-space Linux programs (DBus, PulseAudio, etc.).
+        // When --user explicitly switches users, do not keep a previous user's runtime dir.
         char xdg_dir[64];
         snprintf(xdg_dir, sizeof(xdg_dir), "/run/user/%u", target_uid);
-        setenv("XDG_RUNTIME_DIR", xdg_dir, 0); // 0 = don't overwrite if user passed it via sudo -E
+        if (g_ctx.run_as_user[0] != '\0') {
+            struct stat st;
+            if (stat(xdg_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+                setenv("XDG_RUNTIME_DIR", xdg_dir, 1);
+            } else {
+                unsetenv("XDG_RUNTIME_DIR");
+            }
+        } else {
+            setenv("XDG_RUNTIME_DIR", xdg_dir, 0); // 0 = don't overwrite if user passed it via sudo -E
+        }
     }
 
     // Unset SUDO_* variables so the child process doesn't behave unexpectedly
@@ -119,7 +129,7 @@ int wait_for_process(pid_t pid) {
         log_debug("Using pidfd to monitor PID %d", pid);
         struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
         while (g_keep_running) {
-            int ret = poll(&pfd, 1, -1);
+            int ret = poll(&pfd, 1, 200);
             if (ret > 0) {
                 close(pidfd);
                 return 0; // Exited

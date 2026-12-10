@@ -121,6 +121,7 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
                     return PARSE_ERR;
                 }
                 ctx->dns_port = (int)p;
+                ctx->dns_port_explicit = true;
                 break;
             }
             case 'd': ctx->redirect_dns = true; break;
@@ -144,7 +145,7 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
             }
             case 'M': {
                 if (getuid() != 0) {
-                    fprintf(stderr, "Error: --mount cannot be used when running cproxy as a setuid binary.\n");
+                    fprintf(stderr, "Error: --mount requires real root privileges and cannot be used as non-root or in setuid mode.\n");
                     return PARSE_ERR;
                 }
                 if (strlen(optarg) >= PATH_MAX * 2 + 2) {
@@ -191,7 +192,7 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
             }
             case 'u':
                 if (getuid() != 0) {
-                    fprintf(stderr, "Error: --user cannot be used when running cproxy as a setuid binary.\n");
+                    fprintf(stderr, "Error: --user requires real root privileges and cannot be used as non-root or in setuid mode.\n");
                     return PARSE_ERR;
                 }
                 if (optarg[0] == '\0') {
@@ -308,7 +309,11 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
 
     if (ctx->clean_stale) {
         if (getuid() != 0) {
-            fprintf(stderr, "Error: --clean requires root privileges and cannot be used in setuid mode.\n");
+            fprintf(stderr, "Error: --clean requires real root privileges and cannot be used as non-root or in setuid mode.\n");
+            return PARSE_ERR;
+        }
+        if (ctx->target_pid > 0 || optind < argc) {
+            fprintf(stderr, "Error: --clean cannot be combined with --pid or a target command.\n");
             return PARSE_ERR;
         }
         return PARSE_OK;
@@ -328,6 +333,18 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
          ctx->env_count > 0 || ctx->run_as_user[0] != '\0') && ctx->target_pid > 0) {
         fprintf(stderr, "Error: --hosts, --resolvconf, --mount, --env, and --user cannot be used with --pid (already running processes).\n");
         return PARSE_ERR;
+    }
+
+    if (ctx->run_as_user[0] != '\0' && !getpwnam(ctx->run_as_user)) {
+        fprintf(stderr, "Error: User '%s' not found.\n", ctx->run_as_user);
+        return PARSE_ERR;
+    }
+
+    if (ctx->dns_port_explicit &&
+        (ctx->mode == MODE_DIRECT || ctx->mode == MODE_TRACE ||
+         (ctx->mode == MODE_REDIRECT && !ctx->redirect_dns))) {
+        fprintf(stderr, "Warning: --dns-port has no effect in this mode%s.\n",
+                ctx->mode == MODE_REDIRECT ? " without --redirect-dns" : "");
     }
 
     ctx->is_attaching = (ctx->target_pid > 0);

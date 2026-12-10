@@ -18,21 +18,21 @@ static void get_chain_name(char *buf, size_t len, const char *prefix, pid_t pid,
     snprintf(buf, len, "CP%s_%s_%d", ipv6 ? "6" : "", prefix, pid);
 }
 
-static void init_cgroup_match(CgroupMatch *m, pid_t pid) {
+static void init_cgroup_match(CgroupMatch *m, pid_t id) {
     m->is_v2 = g_ctx.is_v2;
     if (g_ctx.is_v2) {
-        const char *p = strstr(g_ctx.cgroup_path, "/sys/fs/cgroup");
-        if (p) {
-            p += strlen("/sys/fs/cgroup");
+        size_t base_len = strlen(g_ctx.cg_base);
+        if (base_len > 0 && strncmp(g_ctx.cgroup_path, g_ctx.cg_base, base_len) == 0) {
+            const char *p = g_ctx.cgroup_path + base_len;
             if (*p == '\0') p = "/";
             snprintf(m->path, sizeof(m->path), "%s", p);
         } else {
-            snprintf(m->path, sizeof(m->path), "/cproxy-%d", pid);
+            snprintf(m->path, sizeof(m->path), "/cproxy-%d", id);
         }
         m->classid_hex[0] = '\0';
     } else {
         m->path[0] = '\0';
-        snprintf(m->classid_hex, sizeof(m->classid_hex), "0x%08x", get_cgroup_v1_classid(pid));
+        snprintf(m->classid_hex, sizeof(m->classid_hex), "0x%08x", get_cgroup_v1_classid(id));
     }
 }
 
@@ -67,27 +67,7 @@ static int setup_tproxy_routing(int mark, int family) {
 
     log_debug("Setting up TProxy routing for %s (mark: %s)", is_ipv6 ? "IPv6" : "IPv4", mark_hex);
 
-    if (is_ipv6) g_ctx.created_v6_tp_route = true;
-    else g_ctx.created_v4_tp_route = true;
-
-    CmdBuf del_rule;
-    ip_cmd_init(&del_rule, family);
-    cmd_add2(&del_rule, "rule", "delete");
-    cmd_add2(&del_rule, "fwmark", mark_hex);
-    cmd_add2(&del_rule, "table", table_dec);
-    if (!g_ctx.dry_run) {
-        while (cmd_run(&del_rule, true) == 0);
-    } else {
-        cmd_run(&del_rule, true);
-    }
-
-    CmdBuf del_route;
-    ip_cmd_init(&del_route, family);
-    cmd_add2(&del_route, "route", "delete");
-    cmd_add2(&del_route, "local", any_addr);
-    cmd_add2(&del_route, "dev", "lo");
-    cmd_add2(&del_route, "table", table_dec);
-    cmd_run(&del_route, true);
+    g_ctx.created_resources |= is_ipv6 ? RES_V6_TP_ROUTE : RES_V4_TP_ROUTE;
 
     CmdBuf add_rule;
     ip_cmd_init(&add_rule, family);
@@ -98,7 +78,7 @@ static int setup_tproxy_routing(int mark, int family) {
 
     CmdBuf add_route;
     ip_cmd_init(&add_route, family);
-    cmd_add2(&add_route, "route", "add");
+    cmd_add2(&add_route, "route", "replace");
     cmd_add2(&add_route, "local", any_addr);
     cmd_add2(&add_route, "dev", "lo");
     cmd_add2(&add_route, "table", table_dec);
@@ -152,9 +132,12 @@ static void destroy_chain(const char *table, const char *chain, const char *pare
 
 static int init_chain(const char *table, const char *chain, const char *parent,
                       const char *ipt_cmd, const ParentMatch *pm) {
-    destroy_chain(table, chain, parent, ipt_cmd, pm);
-
-    CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", table, "-N", chain, NULL));
+    // Fast path: chain name is keyed by our unique instance PID, so -N almost always succeeds
+    // on the first try without spending 3 extra fork/exec calls pre-deleting a nonexistent chain.
+    if (cmd_run_args(true, ipt_cmd, "-w", "-t", table, "-N", chain, NULL) != 0) {
+        destroy_chain(table, chain, parent, ipt_cmd, pm);
+        CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", table, "-N", chain, NULL));
+    }
 
     CmdBuf ins;
     cmd_init(&ins, ipt_cmd);
@@ -180,14 +163,13 @@ static int apply_bypass_rules(const char *chain, const char *table, const char *
     return 0;
 }
 
-static int apply_block_family(int family, pid_t pid, const CgroupMatch *cg) {
+static int apply_block_family(int family, pid_t id, const CgroupMatch *cg) {
     bool is_ipv6 = (family == AF_INET6);
     const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
     char blk[64];
-    get_chain_name(blk, sizeof(blk), "BLK_OUT", pid, is_ipv6);
+    get_chain_name(blk, sizeof(blk), "BLK_OUT", id, is_ipv6);
 
-    if (is_ipv6) g_ctx.created_v6_blk = true;
-    else g_ctx.created_v4_blk = true;
+    g_ctx.created_resources |= is_ipv6 ? RES_V6_BLK : RES_V4_BLK;
 
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
     CHECK(init_chain("raw", blk, "OUTPUT", ipt_cmd, &pm));
@@ -202,24 +184,19 @@ static bool has_dns_override_for_family(int family) {
     return (family == AF_INET6) ? is_valid_ipv6(g_ctx.override_dns) : is_valid_ipv4(g_ctx.override_dns);
 }
 
-static int apply_dns_override_for_family(int family, pid_t pid, const CgroupMatch *cg) {
+static int apply_dns_override_for_family(int family, pid_t id, const CgroupMatch *cg) {
     if (!has_dns_override_for_family(family)) return 0;
 
     bool is_ipv6 = (family == AF_INET6);
     const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
     char dns_chain[64];
-    get_chain_name(dns_chain, sizeof(dns_chain), "TP_DNS", pid, is_ipv6);
+    get_chain_name(dns_chain, sizeof(dns_chain), "TP_DNS", id, is_ipv6);
 
-    if (is_ipv6) g_ctx.created_v6_dns = true;
-    else g_ctx.created_v4_dns = true;
+    g_ctx.created_resources |= is_ipv6 ? RES_V6_DNS : RES_V4_DNS;
 
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
     CHECK(init_chain("nat", dns_chain, "OUTPUT", ipt_cmd, &pm));
     CHECK(apply_bypass_rules(dns_chain, "nat", ipt_cmd));
-    CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", dns_chain,
-                       "-p", "udp", "-o", "lo", "!", "--dport", "53", "-j", "RETURN", NULL));
-    CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", dns_chain,
-                       "-p", "tcp", "-o", "lo", "!", "--dport", "53", "-j", "RETURN", NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", dns_chain,
                        "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", g_ctx.override_dns, NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", dns_chain,
@@ -227,16 +204,15 @@ static int apply_dns_override_for_family(int family, pid_t pid, const CgroupMatc
     return 0;
 }
 
-static int apply_redirect_rules_for_family(int family, pid_t pid, const CgroupMatch *cg) {
+static int apply_redirect_rules_for_family(int family, pid_t id, const CgroupMatch *cg) {
     bool is_ipv6 = (family == AF_INET6);
     const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
     char out[64], port_str[16], dns_port_str[16];
-    get_chain_name(out, sizeof(out), "RD_OUT", pid, is_ipv6);
+    get_chain_name(out, sizeof(out), "RD_OUT", id, is_ipv6);
     snprintf(port_str, sizeof(port_str), "%d", g_ctx.port);
     snprintf(dns_port_str, sizeof(dns_port_str), "%d", g_ctx.dns_port);
 
-    if (is_ipv6) g_ctx.created_v6_rd = true;
-    else g_ctx.created_v4_rd = true;
+    g_ctx.created_resources |= is_ipv6 ? RES_V6_RD : RES_V4_RD;
 
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
     CHECK(init_chain("nat", out, "OUTPUT", ipt_cmd, &pm));
@@ -252,8 +228,6 @@ static int apply_redirect_rules_for_family(int family, pid_t pid, const CgroupMa
         CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", out,
                            "-p", "tcp", "--dport", "53", "-j", "REDIRECT", "--to-ports", dns_port_str, NULL));
     } else {
-        CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", out,
-                           "-p", "udp", "-o", "lo", "-j", "RETURN", NULL));
         CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", out,
                            "-p", "tcp", "-o", "lo", "-j", "RETURN", NULL));
     }
@@ -294,20 +268,19 @@ static int setup_redirect(pid_t pid, const CgroupMatch *cg) {
     return 0;
 }
 
-static int apply_tproxy_rules_for_family(int family, pid_t pid, const CgroupMatch *cg, const char *mark_hex) {
+static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch *cg, const char *mark_hex) {
     bool is_ipv6 = (family == AF_INET6);
     const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
     const char *lo_ip = is_ipv6 ? "::1" : "127.0.0.1";
     char pre[64], out[64], port_str[16], dns_port_str[16];
-    get_chain_name(pre, sizeof(pre), "TP_PRE", pid, is_ipv6);
-    get_chain_name(out, sizeof(out), "TP_OUT", pid, is_ipv6);
+    get_chain_name(pre, sizeof(pre), "TP_PRE", id, is_ipv6);
+    get_chain_name(out, sizeof(out), "TP_OUT", id, is_ipv6);
     snprintf(port_str, sizeof(port_str), "%d", g_ctx.port);
     snprintf(dns_port_str, sizeof(dns_port_str), "%d", g_ctx.dns_port);
 
     CHECK(setup_tproxy_routing(g_ctx.tproxy_mark, family));
 
-    if (is_ipv6) g_ctx.created_v6_tp = true;
-    else g_ctx.created_v4_tp = true;
+    g_ctx.created_resources |= is_ipv6 ? RES_V6_TP : RES_V4_TP;
 
     ParentMatch mark_pm = { .use_mark = true, .cg = NULL, .mark_hex = mark_hex };
     CHECK(init_chain("mangle", pre, "PREROUTING", ipt_cmd, &mark_pm));
@@ -345,14 +318,19 @@ static int apply_tproxy_rules_for_family(int family, pid_t pid, const CgroupMatc
                            "-p", "udp", "-o", "lo", "-j", "RETURN", NULL));
     }
 
+    // Mark only outbound NEW flows in conntrack so inbound server replies remain unmarked,
+    // copy only our own mark back onto skb->mark, and ACCEPT marked packets so outer nested
+    // cproxy chains cannot overwrite an inner cproxy instance's mark.
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", out,
                        "-p", "tcp", "-m", "conntrack", "--ctstate", "NEW", "-j", "CONNMARK", "--set-mark", mark_hex, NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", out,
                        "-p", "udp", "-m", "conntrack", "--ctstate", "NEW", "-j", "CONNMARK", "--set-mark", mark_hex, NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", out,
-                       "-p", "tcp", "-j", "CONNMARK", "--restore-mark", NULL));
+                       "-p", "tcp", "-m", "connmark", "--mark", mark_hex, "-j", "MARK", "--set-mark", mark_hex, NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", out,
-                       "-p", "udp", "-j", "CONNMARK", "--restore-mark", NULL));
+                       "-p", "udp", "-m", "connmark", "--mark", mark_hex, "-j", "MARK", "--set-mark", mark_hex, NULL));
+    CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", out,
+                       "-m", "mark", "--mark", mark_hex, "-j", "ACCEPT", NULL));
 
     return 0;
 }
@@ -388,146 +366,135 @@ static int setup_tproxy(pid_t pid, const CgroupMatch *cg, const char *mark_hex) 
     return 0;
 }
 
-static int setup_trace(pid_t pid, const CgroupMatch *cg) {
+static int setup_trace(pid_t id, const CgroupMatch *cg) {
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
-    if (!g_ctx.ipv6_only && has_iptables()) {
-        char out4[64];
-        get_chain_name(out4, sizeof(out4), "TR_OUT", pid, false);
-        g_ctx.created_v4_tr = true;
-        CHECK(init_chain("raw", out4, "OUTPUT", "iptables", &pm));
-        CHECK(apply_bypass_rules(out4, "raw", "iptables"));
-        CHECK(cmd_run_args(false, "iptables", "-w", "-t", "raw", "-A", out4,
-                           "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+    if (!g_ctx.ipv6_only) {
+        if (has_iptables()) {
+            char out4[64];
+            get_chain_name(out4, sizeof(out4), "TR_OUT", id, false);
+            g_ctx.created_resources |= RES_V4_TR;
+            CHECK(init_chain("raw", out4, "OUTPUT", "iptables", &pm));
+            CHECK(apply_bypass_rules(out4, "raw", "iptables"));
+            CHECK(cmd_run_args(false, "iptables", "-w", "-t", "raw", "-A", out4,
+                               "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+        }
+    } else if (has_iptables()) {
+        CHECK(apply_block_family(AF_INET, id, cg));
     }
 
-    if (!g_ctx.ipv4_only && has_ip6tables()) {
-        char out6[64];
-        get_chain_name(out6, sizeof(out6), "TR_OUT", pid, true);
-        g_ctx.created_v6_tr = true;
-        CHECK(init_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
-        CHECK(apply_bypass_rules(out6, "raw", "ip6tables"));
-        CHECK(cmd_run_args(false, "ip6tables", "-w", "-t", "raw", "-A", out6,
-                           "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+    if (!g_ctx.ipv4_only) {
+        if (has_ip6tables()) {
+            char out6[64];
+            get_chain_name(out6, sizeof(out6), "TR_OUT", id, true);
+            g_ctx.created_resources |= RES_V6_TR;
+            CHECK(init_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
+            CHECK(apply_bypass_rules(out6, "raw", "ip6tables"));
+            CHECK(cmd_run_args(false, "ip6tables", "-w", "-t", "raw", "-A", out6,
+                               "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+        } else if (g_ctx.ipv6_only) {
+            log_error("IPv6 support requested (--ipv6-only) but ip6tables not available.");
+            return -1;
+        }
+    } else if (has_ip6tables()) {
+        CHECK(apply_block_family(AF_INET6, id, cg));
     }
     return 0;
 }
 
-static int setup_direct(pid_t pid, const CgroupMatch *cg) {
+static int setup_direct(pid_t id, const CgroupMatch *cg) {
     if (g_ctx.ipv4_only && has_ip6tables()) {
-        CHECK(apply_block_family(AF_INET6, pid, cg));
+        CHECK(apply_block_family(AF_INET6, id, cg));
     } else if (g_ctx.ipv6_only) {
         if (!has_ip6tables()) {
             log_error("IPv6 support requested (--ipv6-only) but ip6tables not available.");
             return -1;
         }
         if (has_iptables()) {
-            CHECK(apply_block_family(AF_INET, pid, cg));
+            CHECK(apply_block_family(AF_INET, id, cg));
         }
     }
 
     if (g_ctx.has_override_dns) {
         if (!g_ctx.ipv6_only && has_iptables()) {
-            CHECK(apply_dns_override_for_family(AF_INET, pid, cg));
+            CHECK(apply_dns_override_for_family(AF_INET, id, cg));
         }
         if (!g_ctx.ipv4_only && has_ip6tables()) {
-            CHECK(apply_dns_override_for_family(AF_INET6, pid, cg));
+            CHECK(apply_dns_override_for_family(AF_INET6, id, cg));
         }
     }
     return 0;
 }
 
-int setup_iptables(pid_t pid) {
+int setup_iptables(void) {
+    pid_t id = g_ctx.instance_pid;
     CgroupMatch cg;
-    init_cgroup_match(&cg, pid);
+    init_cgroup_match(&cg, id);
 
     char mark_hex[32];
-    snprintf(mark_hex, sizeof(mark_hex), "0x%x", pid + TPROXY_MARK_OFFSET);
+    snprintf(mark_hex, sizeof(mark_hex), "0x%x", id + TPROXY_MARK_OFFSET);
 
     switch (g_ctx.mode) {
-        case MODE_REDIRECT: return setup_redirect(pid, &cg);
-        case MODE_TPROXY:   return setup_tproxy(pid, &cg, mark_hex);
-        case MODE_TRACE:    return setup_trace(pid, &cg);
-        case MODE_DIRECT:   return setup_direct(pid, &cg);
+        case MODE_REDIRECT: return setup_redirect(id, &cg);
+        case MODE_TPROXY:   return setup_tproxy(id, &cg, mark_hex);
+        case MODE_TRACE:    return setup_trace(id, &cg);
+        case MODE_DIRECT:   return setup_direct(id, &cg);
     }
     return -1;
 }
 
 void cleanup_iptables(void) {
-    pid_t pid = g_ctx.target_pid;
-    if (pid <= 0) return;
+    pid_t id = g_ctx.instance_pid;
+    if (id <= 0 || g_ctx.created_resources == 0) return;
 
     CgroupMatch cg;
-    init_cgroup_match(&cg, pid);
+    init_cgroup_match(&cg, id);
     ParentMatch cg_pm = { .use_mark = false, .cg = &cg, .mark_hex = NULL };
 
     char mark_hex[32];
-    snprintf(mark_hex, sizeof(mark_hex), "0x%x", pid + TPROXY_MARK_OFFSET);
+    snprintf(mark_hex, sizeof(mark_hex), "0x%x", id + TPROXY_MARK_OFFSET);
     ParentMatch mark_pm = { .use_mark = true, .cg = NULL, .mark_hex = mark_hex };
 
-    char chain[64];
+    typedef struct {
+        uint32_t flag;
+        const char *table;
+        const char *prefix;
+        const char *parent;
+        bool ipv6;
+        bool use_mark;
+    } ChainCleanupDesc;
 
-    if (g_ctx.created_v4_rd) {
-        get_chain_name(chain, sizeof(chain), "RD_OUT", pid, false);
-        destroy_chain("nat", chain, "OUTPUT", "iptables", &cg_pm);
-        g_ctx.created_v4_rd = false;
+    static const ChainCleanupDesc chains[] = {
+        { RES_V4_RD,  "nat",    "RD_OUT",  "OUTPUT",     false, false },
+        { RES_V6_RD,  "nat",    "RD_OUT",  "OUTPUT",     true,  false },
+        { RES_V4_BLK, "raw",    "BLK_OUT", "OUTPUT",     false, false },
+        { RES_V6_BLK, "raw",    "BLK_OUT", "OUTPUT",     true,  false },
+        { RES_V4_TP,  "mangle", "TP_PRE",  "PREROUTING", false, true  },
+        { RES_V4_TP,  "mangle", "TP_OUT",  "OUTPUT",     false, false },
+        { RES_V6_TP,  "mangle", "TP_PRE",  "PREROUTING", true,  true  },
+        { RES_V6_TP,  "mangle", "TP_OUT",  "OUTPUT",     true,  false },
+        { RES_V4_DNS, "nat",    "TP_DNS",  "OUTPUT",     false, false },
+        { RES_V6_DNS, "nat",    "TP_DNS",  "OUTPUT",     true,  false },
+        { RES_V4_TR,  "raw",    "TR_OUT",  "OUTPUT",     false, false },
+        { RES_V6_TR,  "raw",    "TR_OUT",  "OUTPUT",     true,  false },
+    };
+
+    char chain[64];
+    for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); i++) {
+        if (g_ctx.created_resources & chains[i].flag) {
+            const char *ipt_cmd = chains[i].ipv6 ? "ip6tables" : "iptables";
+            get_chain_name(chain, sizeof(chain), chains[i].prefix, id, chains[i].ipv6);
+            destroy_chain(chains[i].table, chain, chains[i].parent, ipt_cmd,
+                          chains[i].use_mark ? &mark_pm : &cg_pm);
+        }
     }
-    if (g_ctx.created_v6_rd) {
-        get_chain_name(chain, sizeof(chain), "RD_OUT", pid, true);
-        destroy_chain("nat", chain, "OUTPUT", "ip6tables", &cg_pm);
-        g_ctx.created_v6_rd = false;
-    }
-    if (g_ctx.created_v4_blk) {
-        get_chain_name(chain, sizeof(chain), "BLK_OUT", pid, false);
-        destroy_chain("raw", chain, "OUTPUT", "iptables", &cg_pm);
-        g_ctx.created_v4_blk = false;
-    }
-    if (g_ctx.created_v6_blk) {
-        get_chain_name(chain, sizeof(chain), "BLK_OUT", pid, true);
-        destroy_chain("raw", chain, "OUTPUT", "ip6tables", &cg_pm);
-        g_ctx.created_v6_blk = false;
-    }
-    if (g_ctx.created_v4_tp) {
-        get_chain_name(chain, sizeof(chain), "TP_PRE", pid, false);
-        destroy_chain("mangle", chain, "PREROUTING", "iptables", &mark_pm);
-        get_chain_name(chain, sizeof(chain), "TP_OUT", pid, false);
-        destroy_chain("mangle", chain, "OUTPUT", "iptables", &cg_pm);
-        g_ctx.created_v4_tp = false;
-    }
-    if (g_ctx.created_v6_tp) {
-        get_chain_name(chain, sizeof(chain), "TP_PRE", pid, true);
-        destroy_chain("mangle", chain, "PREROUTING", "ip6tables", &mark_pm);
-        get_chain_name(chain, sizeof(chain), "TP_OUT", pid, true);
-        destroy_chain("mangle", chain, "OUTPUT", "ip6tables", &cg_pm);
-        g_ctx.created_v6_tp = false;
-    }
-    if (g_ctx.created_v4_dns) {
-        get_chain_name(chain, sizeof(chain), "TP_DNS", pid, false);
-        destroy_chain("nat", chain, "OUTPUT", "iptables", &cg_pm);
-        g_ctx.created_v4_dns = false;
-    }
-    if (g_ctx.created_v6_dns) {
-        get_chain_name(chain, sizeof(chain), "TP_DNS", pid, true);
-        destroy_chain("nat", chain, "OUTPUT", "ip6tables", &cg_pm);
-        g_ctx.created_v6_dns = false;
-    }
-    if (g_ctx.created_v4_tr) {
-        get_chain_name(chain, sizeof(chain), "TR_OUT", pid, false);
-        destroy_chain("raw", chain, "OUTPUT", "iptables", &cg_pm);
-        g_ctx.created_v4_tr = false;
-    }
-    if (g_ctx.created_v6_tr) {
-        get_chain_name(chain, sizeof(chain), "TR_OUT", pid, true);
-        destroy_chain("raw", chain, "OUTPUT", "ip6tables", &cg_pm);
-        g_ctx.created_v6_tr = false;
-    }
-    if (g_ctx.created_v4_tp_route) {
+
+    if (g_ctx.created_resources & RES_V4_TP_ROUTE) {
         cleanup_tproxy_routing(g_ctx.tproxy_mark, AF_INET);
-        g_ctx.created_v4_tp_route = false;
     }
-    if (g_ctx.created_v6_tp_route) {
+    if (g_ctx.created_resources & RES_V6_TP_ROUTE) {
         cleanup_tproxy_routing(g_ctx.tproxy_mark, AF_INET6);
-        g_ctx.created_v6_tp_route = false;
     }
+    g_ctx.created_resources = 0;
 }
 
 static bool is_cproxy_chain_name(const char *name) {
@@ -547,6 +514,71 @@ static bool is_cproxy_chain_name(const char *name) {
     return false;
 }
 
+static bool tokens_jump_to_chain(const char **tokens, int ntok, const char *target_chain) {
+    for (int k = 2; k + 1 < ntok; k++) {
+        if ((strcmp(tokens[k], "-j") == 0 || strcmp(tokens[k], "-g") == 0) &&
+            strcmp(tokens[k + 1], target_chain) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fallback for iptables-nft when a stale rule references an already-deleted cgroup path:
+// deleting by spec fails with ENOENT, whereas deleting by 1-based rule index succeeds.
+static void delete_stale_jumps_by_linenum(const char *parent_chain, const char *stale_chain,
+                                          const char *table, const char *ipt_cmd) {
+    CmdBuf list_cmd;
+    cmd_init(&list_cmd, ipt_cmd);
+    cmd_add(&list_cmd, "-w");
+    cmd_add2(&list_cmd, "-t", table);
+    cmd_add2(&list_cmd, "-S", parent_chain);
+
+    pid_t popen_pid = -1;
+    FILE *fp = cmd_popen(&list_cmd, &popen_pid);
+    if (!fp) return;
+
+    int *matching_nums = NULL;
+    int match_count = 0;
+    int match_cap = 0;
+    int rule_num = 0;
+
+    size_t plen = strlen(parent_chain);
+    char line[4096];
+    while (fgets(line, sizeof(line), fp)) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+
+        if (strncmp(line, "-A ", 3) != 0 ||
+            strncmp(line + 3, parent_chain, plen) != 0 ||
+            (line[3 + plen] != ' ' && line[3 + plen] != '\t' && line[3 + plen] != '\0')) {
+            continue;
+        }
+        rule_num++;
+
+        const char *tokens[CMD_MAX_ARGS];
+        int ntok = cmd_parse_iptables_rule(line, tokens, CMD_MAX_ARGS);
+        if (ntok >= 4 && tokens_jump_to_chain(tokens, ntok, stale_chain)) {
+            if (match_count >= match_cap) {
+                int new_cap = (match_cap == 0) ? 8 : match_cap * 2;
+                int *tmp = realloc(matching_nums, (size_t)new_cap * sizeof(int));
+                if (!tmp) break;
+                matching_nums = tmp;
+                match_cap = new_cap;
+            }
+            matching_nums[match_count++] = rule_num;
+        }
+    }
+    cmd_pclose(fp, popen_pid);
+
+    for (int i = match_count - 1; i >= 0; i--) {
+        char num_str[16];
+        snprintf(num_str, sizeof(num_str), "%d", matching_nums[i]);
+        cmd_run_args(true, ipt_cmd, "-w", "-t", table, "-D", parent_chain, num_str, NULL);
+    }
+    free(matching_nums);
+}
+
 static void delete_rule_if_jumps_to(const char *rule_line, const char *stale_chain,
                                     const char *table, const char *ipt_cmd) {
     char work[4096];
@@ -559,16 +591,7 @@ static void delete_rule_if_jumps_to(const char *rule_line, const char *stale_cha
     if (ntok < 4) return;
     if (strcmp(tokens[0], "-A") != 0) return;
     if (strcmp(tokens[1], stale_chain) == 0) return; // Rules inside stale chain are flushed with -F
-
-    bool jumps_to_stale = false;
-    for (int k = 2; k + 1 < ntok; k++) {
-        if ((strcmp(tokens[k], "-j") == 0 || strcmp(tokens[k], "-g") == 0) &&
-            strcmp(tokens[k + 1], stale_chain) == 0) {
-            jumps_to_stale = true;
-            break;
-        }
-    }
-    if (!jumps_to_stale) return;
+    if (!tokens_jump_to_chain(tokens, ntok, stale_chain)) return;
 
     CmdBuf del;
     cmd_init(&del, ipt_cmd);
@@ -578,7 +601,9 @@ static void delete_rule_if_jumps_to(const char *rule_line, const char *stale_cha
     for (int k = 1; k < ntok; k++) {
         cmd_add(&del, tokens[k]);
     }
-    cmd_run(&del, true);
+    if (cmd_run(&del, true) != 0 && !g_ctx.dry_run) {
+        delete_stale_jumps_by_linenum(tokens[1], stale_chain, table, ipt_cmd);
+    }
 }
 
 static void cleanup_chains_in_table(const char *table, const char *ipt_cmd) {
