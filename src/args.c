@@ -63,7 +63,8 @@ static int append_mount(Context *ctx, char *src, char *dest) {
 }
 
 enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
-    char mode_str[32] = "redirect";
+    const char *mode_str = "redirect";
+    bool dns_port_explicit = false;
     struct option long_options[] = {
         {"port", required_argument, 0, 'p'},
         {"dns-port", required_argument, 0, 'l'},
@@ -98,7 +99,7 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
         switch (opt) {
             case '4': ctx->ipv4_only = true; break;
             case '6': ctx->ipv6_only = true; break;
-            case 'n': snprintf(mode_str, sizeof(mode_str), "direct"); break;
+            case 'n': mode_str = "direct"; break;
             case 'v':
                 printf("cproxy version %s\n", CPROXY_VERSION);
                 return PARSE_EXIT;
@@ -121,11 +122,11 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
                     return PARSE_ERR;
                 }
                 ctx->dns_port = (int)p;
-                ctx->dns_port_explicit = true;
+                dns_port_explicit = true;
                 break;
             }
             case 'd': ctx->redirect_dns = true; break;
-            case 'm': snprintf(mode_str, sizeof(mode_str), "%s", optarg); break;
+            case 'm': mode_str = optarg; break;
             case 'V': ctx->verbose = true; break;
             case 'D': ctx->dry_run = true; break;
             case 'C': ctx->clean_stale = true; break;
@@ -340,7 +341,7 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
         return PARSE_ERR;
     }
 
-    if (ctx->dns_port_explicit &&
+    if (dns_port_explicit &&
         (ctx->mode == MODE_DIRECT || ctx->mode == MODE_TRACE ||
          (ctx->mode == MODE_REDIRECT && !ctx->redirect_dns))) {
         fprintf(stderr, "Warning: --dns-port has no effect in this mode%s.\n",

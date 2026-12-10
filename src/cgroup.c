@@ -151,16 +151,22 @@ int init_cgroup_support(void) {
         snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup");
     } else {
         g_ctx.is_v2 = false;
-        snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup/net_cls");
-        if (!g_ctx.dry_run && stat(g_ctx.cg_base, &st) != 0) {
-            log_error("Cgroup v1 net_cls controller not found at %s", g_ctx.cg_base);
-            return -1;
+        if (stat("/sys/fs/cgroup/net_cls", &st) == 0) {
+            snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup/net_cls");
+        } else if (stat("/sys/fs/cgroup/net_cls,net_prio", &st) == 0) {
+            snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup/net_cls,net_prio");
+        } else {
+            snprintf(g_ctx.cg_base, sizeof(g_ctx.cg_base), "/sys/fs/cgroup/net_cls");
+            if (!g_ctx.dry_run) {
+                log_error("Cgroup v1 net_cls controller not found at %s", g_ctx.cg_base);
+                return -1;
+            }
         }
     }
     return 0;
 }
 
-int setup_cgroup(pid_t pid) {
+int create_cgroup(pid_t pid) {
     char rel_path[PATH_MAX] = "";
     if (g_ctx.is_attaching) {
         // Create the proxy cgroup inside the target process's own cgroup so
@@ -204,7 +210,7 @@ int setup_cgroup(pid_t pid) {
     g_ctx.cgroup_created = true;
 
     if (!g_ctx.is_v2) {
-        // Configure classid before moving PID so newly created sockets are tagged immediately.
+        // Configure classid before any PID is attached so sockets are tagged immediately.
         uint32_t classid = get_cgroup_v1_classid(g_ctx.instance_pid);
         if (write_cg_file("net_cls.classid", "0x%08x\n", classid) != 0) {
             log_error("Failed to set net_cls.classid (refusing to continue with unproxied traffic)");
@@ -212,6 +218,11 @@ int setup_cgroup(pid_t pid) {
         }
     }
 
+    return 0;
+}
+
+int attach_pid_to_cgroup(pid_t pid) {
+    if (g_ctx.dry_run) return 0;
     if (add_pid_to_cgroup(pid, g_ctx.cgroup_path) != 0) {
         perror("Failed to add PID to cgroup");
         return -1;
@@ -243,9 +254,11 @@ static void kill_cgroup_processes_at(const char *cg_path) {
     snprintf(kill_file, sizeof(kill_file), "%s/cgroup.kill", cg_path);
     FILE *f = fopen(kill_file, "w");
     if (f) {
-        fprintf(f, "1\n");
-        fclose(f);
-        return;
+        int write_res = fprintf(f, "1\n");
+        int close_res = fclose(f);
+        if (write_res >= 0 && close_res == 0) {
+            return;
+        }
     }
 
     // 2. Fallback: sweep cgroup.procs / tasks and kill all remaining processes
@@ -291,13 +304,12 @@ void cleanup_cgroup(void) {
         }
     }
 
-    if (restore_path) {
-        move_pids_to_parent(g_ctx.cgroup_path, restore_path);
-    }
-
     int rc = -1;
     int saved_errno = 0;
     for (int attempt = 0; attempt <= 10; attempt++) {
+        if (restore_path) {
+            move_pids_to_parent(g_ctx.cgroup_path, restore_path);
+        }
         rc = rmdir(g_ctx.cgroup_path);
         if (rc == 0) break;
         saved_errno = errno;

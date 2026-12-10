@@ -1,6 +1,7 @@
 #include "cproxy.h"
 
 void log_msg(LogLevel level, const char *fmt, ...) {
+    if (!fmt) return;
     if (level == LOG_LEVEL_DEBUG && !g_ctx.verbose && !g_ctx.dry_run) return;
 
     const char *prefix;
@@ -57,6 +58,7 @@ static bool is_allowed_mount_file_stat(const struct stat *st) {
     if (S_ISCHR(st->st_mode)) {
         struct stat null_st;
         if (stat("/dev/null", &null_st) == 0 &&
+            S_ISCHR(null_st.st_mode) &&
             st->st_dev == null_st.st_dev &&
             st->st_rdev == null_st.st_rdev) {
             return true;
@@ -89,7 +91,7 @@ int open_safe_mount_file(const char *path, const char *label, char **resolved_ou
         dropped_eff = true;
     }
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     int open_errno = errno;
     char *resolved = (fd >= 0 && resolved_out) ? realpath(path, NULL) : NULL;
 
@@ -194,7 +196,7 @@ bool has_loopback_nameserver(void) {
         while (*p == ' ' || *p == '\t') p++;
         char ip[64];
         size_t i = 0;
-        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '#' && i < sizeof(ip) - 1) {
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '#' && *p != ';' && i < sizeof(ip) - 1) {
             ip[i++] = *p++;
         }
         ip[i] = '\0';
@@ -220,7 +222,8 @@ int is_pid_alive(pid_t pid) {
         return (errno != ENOENT);
     }
     char buf[256];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf) - 1)) == -1 && errno == EINTR);
     close(fd);
     if (n > 0) {
         buf[n] = '\0';
@@ -293,36 +296,16 @@ static int parse_single_bypass_token(const char *raw_token, BypassRule *out) {
     return 1;
 }
 
-int is_valid_bypass_str(const char *str) {
-    if (!str || str[0] == '\0') return 1;
+static int parse_bypass_list(const char *str, BypassRule **rules_out, int *count_out, bool emit_errors) {
+    if (rules_out) *rules_out = NULL;
+    if (count_out) *count_out = 0;
+    if (!str || str[0] == '\0') return 0;
+
     char *copy = strdup(str);
-    if (!copy) return 0;
-
-    int valid = 1;
-    int rule_count = 0;
-    char *saveptr = NULL;
-    char *token = strtok_r(copy, ",", &saveptr);
-    while (token != NULL) {
-        int rc = parse_single_bypass_token(token, NULL);
-        if (rc < 0) {
-            valid = 0;
-            break;
-        }
-        if (rc > 0 && ++rule_count > MAX_BYPASS_RULES) {
-            valid = 0;
-            break;
-        }
-        token = strtok_r(NULL, ",", &saveptr);
+    if (!copy) {
+        if (emit_errors) perror("strdup failed");
+        return -1;
     }
-    free(copy);
-    return valid;
-}
-
-int parse_bypass_rules(Context *ctx) {
-    if (!ctx->bypass_str || ctx->bypass_str[0] == '\0') return 0;
-
-    char *copy = strdup(ctx->bypass_str);
-    if (!copy) return -1;
 
     BypassRule *rules = NULL;
     int count = 0;
@@ -332,41 +315,52 @@ int parse_bypass_rules(Context *ctx) {
     char *token = strtok_r(copy, ",", &saveptr);
     while (token != NULL) {
         BypassRule rule;
-        int rc = parse_single_bypass_token(token, &rule);
+        int rc = parse_single_bypass_token(token, rules_out ? &rule : NULL);
         if (rc < 0) {
+            if (emit_errors) log_error("Failed to parse bypass token: %s", token);
             free(rules);
             free(copy);
-            log_error("Failed to parse bypass token: %s", token);
             return -1;
         }
         if (rc > 0) {
             if (count >= MAX_BYPASS_RULES) {
+                if (emit_errors) log_error("Too many --bypass rules (maximum %d)", MAX_BYPASS_RULES);
                 free(rules);
                 free(copy);
-                log_error("Too many --bypass rules (maximum %d)", MAX_BYPASS_RULES);
                 return -1;
             }
-            if (count >= capacity) {
-                int new_cap = (capacity == 0) ? 8 : capacity * 2;
-                BypassRule *tmp = realloc(rules, (size_t)new_cap * sizeof(BypassRule));
-                if (!tmp) {
-                    free(rules);
-                    free(copy);
-                    perror("realloc failed");
-                    return -1;
+            if (rules_out) {
+                if (count >= capacity) {
+                    int new_cap = (capacity == 0) ? 8 : capacity * 2;
+                    BypassRule *tmp = realloc(rules, (size_t)new_cap * sizeof(BypassRule));
+                    if (!tmp) {
+                        if (emit_errors) perror("realloc failed");
+                        free(rules);
+                        free(copy);
+                        return -1;
+                    }
+                    rules = tmp;
+                    capacity = new_cap;
                 }
-                rules = tmp;
-                capacity = new_cap;
+                rules[count] = rule;
             }
-            rules[count++] = rule;
+            count++;
         }
         token = strtok_r(NULL, ",", &saveptr);
     }
     free(copy);
 
-    ctx->bypass_rules = rules;
-    ctx->bypass_count = count;
+    if (rules_out) *rules_out = rules;
+    if (count_out) *count_out = count;
     return 0;
+}
+
+int is_valid_bypass_str(const char *str) {
+    return parse_bypass_list(str, NULL, NULL, false) == 0 ? 1 : 0;
+}
+
+int parse_bypass_rules(Context *ctx) {
+    return parse_bypass_list(ctx->bypass_str, &ctx->bypass_rules, &ctx->bypass_count, true);
 }
 
 static int probe_tool(const char *prog, const char *arg) {

@@ -82,12 +82,12 @@ void drop_privileges(void) {
         }
     }
 
-    if (setgid(target_gid) != 0) {
-        perror("setgid failed");
+    if (setresgid(target_gid, target_gid, target_gid) != 0) {
+        perror("setresgid failed");
         _exit(1);
     }
-    if (setuid(target_uid) != 0) {
-        perror("setuid failed");
+    if (setresuid(target_uid, target_uid, target_uid) != 0) {
+        perror("setresuid failed");
         _exit(1);
     }
 
@@ -101,17 +101,18 @@ void drop_privileges(void) {
 
         // Restore XDG_RUNTIME_DIR which is often stripped by sudo
         // and required by many user-space Linux programs (DBus, PulseAudio, etc.).
-        // When --user explicitly switches users, do not keep a previous user's runtime dir.
+        // Only expose it if the runtime directory actually exists and belongs to target_uid.
         char xdg_dir[64];
         snprintf(xdg_dir, sizeof(xdg_dir), "/run/user/%u", target_uid);
+        struct stat st;
+        bool valid_xdg = (stat(xdg_dir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == target_uid);
         if (g_ctx.run_as_user[0] != '\0') {
-            struct stat st;
-            if (stat(xdg_dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (valid_xdg) {
                 setenv("XDG_RUNTIME_DIR", xdg_dir, 1);
             } else {
                 unsetenv("XDG_RUNTIME_DIR");
             }
-        } else {
+        } else if (valid_xdg) {
             setenv("XDG_RUNTIME_DIR", xdg_dir, 0); // 0 = don't overwrite if user passed it via sudo -E
         }
     }

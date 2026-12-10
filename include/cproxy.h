@@ -10,7 +10,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
 #include <pwd.h>
 #include <grp.h>
@@ -90,7 +89,6 @@ typedef struct {
     char cg_base[PATH_MAX];
     char cgroup_path[PATH_MAX];
     char orig_cgroup_path[PATH_MAX];
-    int tproxy_mark;
     bool has_override_dns;
     bool cgroup_created;
     bool clean_stale;
@@ -107,7 +105,6 @@ typedef struct {
     int mount_capacity;
     bool ipv4_only;
     bool ipv6_only;
-    bool dns_port_explicit;
     // Bitmask of iptables/routing resources created for precise cleanup
     uint32_t created_resources;
 } Context;
@@ -115,8 +112,6 @@ typedef struct {
 extern Context g_ctx;
 extern volatile sig_atomic_t g_keep_running;
 extern volatile sig_atomic_t g_term_sig;
-
-void init_context(Context *ctx);
 
 // Logging
 typedef enum {
@@ -164,7 +159,8 @@ int check_dependencies(void);
 
 // Cgroup
 int init_cgroup_support(void);
-int setup_cgroup(pid_t pid);
+int create_cgroup(pid_t pid);
+int attach_pid_to_cgroup(pid_t pid);
 int is_cgroup_empty(void);
 void kill_cgroup_processes(void);
 void cleanup_cgroup(void);
@@ -180,9 +176,5 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]);
 int wait_for_process(pid_t pid);
 void drop_privileges(void);
 int check_process_ownership(pid_t pid);
-
-// Cleanup
-void cleanup(void);
-void do_clean_stale(void);
 
 #endif

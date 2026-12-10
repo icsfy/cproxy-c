@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 import socket
 import struct
-import os
 import sys
 import threading
-import time
 
 # Constants for socket options
 SOL_IP = 0
 IP_TRANSPARENT = 19
 SO_ORIGINAL_DST = 80
-IP6T_SO_ORIGINAL_DST = 80
 
 def build_dns_response(query_data):
     """

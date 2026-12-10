@@ -4,6 +4,7 @@
 ORIG_UID=$(id -u)
 ORIG_GID=$(id -g)
 TMP_HOSTS=""
+TMP_FIFO=""
 
 cleanup_test_sh() {
     if [ -f ./cproxy ]; then
@@ -12,6 +13,7 @@ cleanup_test_sh() {
     fi
     sudo ip rule del fwmark 0x12345 table 74565 2>/dev/null || true
     [ -n "$TMP_HOSTS" ] && rm -f "$TMP_HOSTS"
+    [ -n "$TMP_FIFO" ] && rm -f "$TMP_FIFO"
 }
 trap cleanup_test_sh EXIT
 
@@ -140,6 +142,36 @@ else
 fi
 rm -f "$TMP_HOSTS"
 TMP_HOSTS=""
+
+TMP_FIFO=$(mktemp -u /tmp/cproxy_fifo.XXXXXX)
+mkfifo "$TMP_FIFO"
+./cproxy --mode direct --hosts "$TMP_FIFO" -- true > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] SetUID --hosts rejects FIFO without hanging"
+else
+    echo "[FAIL] SetUID --hosts accepted FIFO"
+    exit 1
+fi
+rm -f "$TMP_FIFO"
+TMP_FIFO=""
+
+./cproxy --mode direct --hosts /tmp -- true > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] SetUID --hosts rejects directory"
+else
+    echo "[FAIL] SetUID --hosts accepted directory"
+    exit 1
+fi
+
+if [ -e /etc/shadow ] && [ ! -r /etc/shadow ]; then
+    ./cproxy --mode direct --hosts /etc/shadow -- true > /dev/null 2>&1
+    if [ $? -ne 0 ]; then
+        echo "[PASS] SetUID --hosts rejects unreadable root-only file"
+    else
+        echo "[FAIL] SetUID --hosts accepted unreadable root-only file"
+        exit 1
+    fi
+fi
 
 # Restore normal permissions after SetUID tests
 sudo chown "${ORIG_UID}:${ORIG_GID}" cproxy && sudo chmod 0755 cproxy
@@ -536,6 +568,34 @@ if [ $PIPE_RC -eq 0 ] && [ -z "$LEAKED_PIPE_CHAINS" ]; then
 else
     echo "[FAIL] cproxy failed SIGPIPE resilience check (rc=$PIPE_RC, leaked='$LEAKED_PIPE_CHAINS')"
     exit 1
+fi
+
+# 37. Closed stdout/stderr safety (sync pipe never aliases stderr)
+sudo ./cproxy --mode redirect --port 1080 -- true 1>&- 2>&-
+CLOSED_FD_RC=$?
+LEAKED_FD_CHAINS=$(sudo iptables -w -t nat -S 2>/dev/null | grep -E '^-N CP_' || true)
+if [ $CLOSED_FD_RC -eq 0 ] && [ -z "$LEAKED_FD_CHAINS" ]; then
+    echo "[PASS] Closed stdout/stderr handled safely without leaking rules"
+else
+    echo "[FAIL] Closed stdout/stderr check failed (rc=$CLOSED_FD_RC, leaked='$LEAKED_FD_CHAINS')"
+    exit 1
+fi
+
+# 38. Trace mode CPROXY_ENV and TProxy --resolvconf warning suppression
+TRACE_ENV_OUT=$(sudo ./cproxy --mode trace -- sh -c 'echo "$CPROXY_ENV"')
+if [ "$TRACE_ENV_OUT" = "cproxy/trace" ]; then
+    echo "[PASS] CPROXY_ENV is set to cproxy/trace in trace mode"
+else
+    echo "[FAIL] Unexpected CPROXY_ENV in trace mode: $TRACE_ENV_OUT"
+    exit 1
+fi
+
+TPROXY_RESOLV_WARN=$(./cproxy -D --mode tproxy --resolvconf /dev/null -- ls 2>&1)
+if echo "$TPROXY_RESOLV_WARN" | grep -q "No --override-dns provided"; then
+    echo "[FAIL] TProxy with --resolvconf emitted false --override-dns warning"
+    exit 1
+else
+    echo "[PASS] TProxy with --resolvconf suppresses false --override-dns warning"
 fi
 
 echo "All basic tests passed!"

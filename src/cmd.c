@@ -70,11 +70,12 @@ static void cmd_format_for_log(const CmdBuf *cmd, char *buf, size_t size) {
 }
 
 static void setup_privileged_child_env(void) {
-    // Reset signal mask so child processes aren't stuck with blocked signals
-    // (important when called from cleanup() which blocks all signals)
+    // Reset signal mask and SIGPIPE so helper tools (iptables/ip) behave normally
+    // (important when called from cleanup() which blocks all signals, and since parent ignores SIGPIPE).
     sigset_t empty;
     sigemptyset(&empty);
     sigprocmask(SIG_SETMASK, &empty, NULL);
+    signal(SIGPIPE, SIG_DFL);
 
     if (setgid(getegid()) != 0) {
         perror("setgid failed in child");
@@ -113,8 +114,6 @@ static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
         log_debug("Executing: %s", log_buf);
         if (g_ctx.dry_run) return 0;
         start = get_time_ms();
-    } else if (!is_probe && g_ctx.dry_run) {
-        return 0;
     }
 
     pid_t pid = fork();

@@ -14,6 +14,13 @@ typedef struct {
     const char *mark_hex;
 } ParentMatch;
 
+static int get_tproxy_mark(pid_t id) {
+    return (int)id + TPROXY_MARK_OFFSET;
+}
+
+static void delete_stale_jumps_by_linenum(const char *parent_chain, const char *stale_chain,
+                                          const char *table, const char *ipt_cmd);
+
 static void get_chain_name(char *buf, size_t len, const char *prefix, pid_t pid, bool ipv6) {
     snprintf(buf, len, "CP%s_%s_%d", ipv6 ? "6" : "", prefix, pid);
 }
@@ -122,7 +129,13 @@ static void destroy_chain(const char *table, const char *chain, const char *pare
     cmd_add2(&del, "-j", chain);
 
     if (!g_ctx.dry_run) {
-        while (cmd_run(&del, true) == 0);
+        int deleted = 0;
+        while (cmd_run(&del, true) == 0) {
+            deleted++;
+        }
+        if (deleted == 0) {
+            delete_stale_jumps_by_linenum(parent, chain, table, ipt_cmd);
+        }
     } else {
         cmd_run(&del, true);
     }
@@ -130,15 +143,19 @@ static void destroy_chain(const char *table, const char *chain, const char *pare
     cmd_run_args(true, ipt_cmd, "-w", "-t", table, "-X", chain, NULL);
 }
 
-static int init_chain(const char *table, const char *chain, const char *parent,
-                      const char *ipt_cmd, const ParentMatch *pm) {
+static int create_chain(const char *table, const char *chain, const char *parent,
+                        const char *ipt_cmd, const ParentMatch *pm) {
     // Fast path: chain name is keyed by our unique instance PID, so -N almost always succeeds
-    // on the first try without spending 3 extra fork/exec calls pre-deleting a nonexistent chain.
+    // on the first try without spending extra fork/exec calls pre-deleting a nonexistent chain.
     if (cmd_run_args(true, ipt_cmd, "-w", "-t", table, "-N", chain, NULL) != 0) {
         destroy_chain(table, chain, parent, ipt_cmd, pm);
         CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", table, "-N", chain, NULL));
     }
+    return 0;
+}
 
+static int link_chain(const char *table, const char *chain, const char *parent,
+                      const char *ipt_cmd, const ParentMatch *pm) {
     CmdBuf ins;
     cmd_init(&ins, ipt_cmd);
     cmd_add(&ins, "-w");
@@ -172,10 +189,11 @@ static int apply_block_family(int family, pid_t id, const CgroupMatch *cg) {
     g_ctx.created_resources |= is_ipv6 ? RES_V6_BLK : RES_V4_BLK;
 
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
-    CHECK(init_chain("raw", blk, "OUTPUT", ipt_cmd, &pm));
+    CHECK(create_chain("raw", blk, "OUTPUT", ipt_cmd, &pm));
     CHECK(apply_bypass_rules(blk, "raw", ipt_cmd));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "raw", "-A", blk, "-o", "lo", "-j", "RETURN", NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "raw", "-A", blk, "-j", "DROP", NULL));
+    CHECK(link_chain("raw", blk, "OUTPUT", ipt_cmd, &pm));
     return 0;
 }
 
@@ -195,12 +213,13 @@ static int apply_dns_override_for_family(int family, pid_t id, const CgroupMatch
     g_ctx.created_resources |= is_ipv6 ? RES_V6_DNS : RES_V4_DNS;
 
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
-    CHECK(init_chain("nat", dns_chain, "OUTPUT", ipt_cmd, &pm));
+    CHECK(create_chain("nat", dns_chain, "OUTPUT", ipt_cmd, &pm));
     CHECK(apply_bypass_rules(dns_chain, "nat", ipt_cmd));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", dns_chain,
                        "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", g_ctx.override_dns, NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", dns_chain,
                        "-p", "tcp", "--dport", "53", "-j", "DNAT", "--to-destination", g_ctx.override_dns, NULL));
+    CHECK(link_chain("nat", dns_chain, "OUTPUT", ipt_cmd, &pm));
     return 0;
 }
 
@@ -215,7 +234,7 @@ static int apply_redirect_rules_for_family(int family, pid_t id, const CgroupMat
     g_ctx.created_resources |= is_ipv6 ? RES_V6_RD : RES_V4_RD;
 
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
-    CHECK(init_chain("nat", out, "OUTPUT", ipt_cmd, &pm));
+    CHECK(create_chain("nat", out, "OUTPUT", ipt_cmd, &pm));
     CHECK(apply_bypass_rules(out, "nat", ipt_cmd));
 
     if (g_ctx.redirect_dns) {
@@ -233,6 +252,7 @@ static int apply_redirect_rules_for_family(int family, pid_t id, const CgroupMat
     }
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "nat", "-A", out,
                        "-p", "tcp", "-j", "REDIRECT", "--to-ports", port_str, NULL));
+    CHECK(link_chain("nat", out, "OUTPUT", ipt_cmd, &pm));
     return 0;
 }
 
@@ -268,7 +288,7 @@ static int setup_redirect(pid_t pid, const CgroupMatch *cg) {
     return 0;
 }
 
-static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch *cg, const char *mark_hex) {
+static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch *cg, int mark, const char *mark_hex) {
     bool is_ipv6 = (family == AF_INET6);
     const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
     const char *lo_ip = is_ipv6 ? "::1" : "127.0.0.1";
@@ -278,12 +298,12 @@ static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch
     snprintf(port_str, sizeof(port_str), "%d", g_ctx.port);
     snprintf(dns_port_str, sizeof(dns_port_str), "%d", g_ctx.dns_port);
 
-    CHECK(setup_tproxy_routing(g_ctx.tproxy_mark, family));
+    CHECK(setup_tproxy_routing(mark, family));
 
     g_ctx.created_resources |= is_ipv6 ? RES_V6_TP : RES_V4_TP;
 
     ParentMatch mark_pm = { .use_mark = true, .cg = NULL, .mark_hex = mark_hex };
-    CHECK(init_chain("mangle", pre, "PREROUTING", ipt_cmd, &mark_pm));
+    CHECK(create_chain("mangle", pre, "PREROUTING", ipt_cmd, &mark_pm));
     CHECK(apply_bypass_rules(pre, "mangle", ipt_cmd));
 
     if (g_ctx.dns_port != g_ctx.port) {
@@ -301,9 +321,10 @@ static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch
         CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", pre,
                            "-p", "tcp", "-j", "TPROXY", "--on-ip", lo_ip, "--on-port", port_str, NULL));
     }
+    CHECK(link_chain("mangle", pre, "PREROUTING", ipt_cmd, &mark_pm));
 
     ParentMatch cg_pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
-    CHECK(init_chain("mangle", out, "OUTPUT", ipt_cmd, &cg_pm));
+    CHECK(create_chain("mangle", out, "OUTPUT", ipt_cmd, &cg_pm));
     CHECK(apply_bypass_rules(out, "mangle", ipt_cmd));
 
     if (has_dns_override_for_family(family)) {
@@ -331,30 +352,18 @@ static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch
                        "-p", "udp", "-m", "connmark", "--mark", mark_hex, "-j", "MARK", "--set-mark", mark_hex, NULL));
     CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", out,
                        "-m", "mark", "--mark", mark_hex, "-j", "ACCEPT", NULL));
+    CHECK(link_chain("mangle", out, "OUTPUT", ipt_cmd, &cg_pm));
 
     return 0;
 }
 
-static int setup_tproxy(pid_t pid, const CgroupMatch *cg, const char *mark_hex) {
-    g_ctx.tproxy_mark = pid + TPROXY_MARK_OFFSET;
+static int setup_tproxy(pid_t pid, const CgroupMatch *cg) {
+    int mark = get_tproxy_mark(pid);
+    char mark_hex[32];
+    snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
 
-    if (!g_ctx.ipv6_only) {
-        CHECK(apply_tproxy_rules_for_family(AF_INET, pid, cg, mark_hex));
-    } else if (has_iptables()) {
-        CHECK(apply_block_family(AF_INET, pid, cg));
-    }
-
-    if (!g_ctx.ipv4_only) {
-        if (has_ip6tables()) {
-            CHECK(apply_tproxy_rules_for_family(AF_INET6, pid, cg, mark_hex));
-        } else if (g_ctx.ipv6_only) {
-            log_error("IPv6 support requested (--ipv6-only) but ip6tables not available.");
-            return -1;
-        }
-    } else if (has_ip6tables()) {
-        CHECK(apply_block_family(AF_INET6, pid, cg));
-    }
-
+    // Install DNS DNAT override before activating mangle OUTPUT marking so
+    // loopback port 53 traffic is never marked before DNAT is ready.
     if (g_ctx.has_override_dns) {
         if (!g_ctx.ipv6_only && has_iptables()) {
             CHECK(apply_dns_override_for_family(AF_INET, pid, cg));
@@ -363,6 +372,24 @@ static int setup_tproxy(pid_t pid, const CgroupMatch *cg, const char *mark_hex) 
             CHECK(apply_dns_override_for_family(AF_INET6, pid, cg));
         }
     }
+
+    if (!g_ctx.ipv6_only) {
+        CHECK(apply_tproxy_rules_for_family(AF_INET, pid, cg, mark, mark_hex));
+    } else if (has_iptables()) {
+        CHECK(apply_block_family(AF_INET, pid, cg));
+    }
+
+    if (!g_ctx.ipv4_only) {
+        if (has_ip6tables()) {
+            CHECK(apply_tproxy_rules_for_family(AF_INET6, pid, cg, mark, mark_hex));
+        } else if (g_ctx.ipv6_only) {
+            log_error("IPv6 support requested (--ipv6-only) but ip6tables not available.");
+            return -1;
+        }
+    } else if (has_ip6tables()) {
+        CHECK(apply_block_family(AF_INET6, pid, cg));
+    }
+
     return 0;
 }
 
@@ -373,10 +400,11 @@ static int setup_trace(pid_t id, const CgroupMatch *cg) {
             char out4[64];
             get_chain_name(out4, sizeof(out4), "TR_OUT", id, false);
             g_ctx.created_resources |= RES_V4_TR;
-            CHECK(init_chain("raw", out4, "OUTPUT", "iptables", &pm));
+            CHECK(create_chain("raw", out4, "OUTPUT", "iptables", &pm));
             CHECK(apply_bypass_rules(out4, "raw", "iptables"));
             CHECK(cmd_run_args(false, "iptables", "-w", "-t", "raw", "-A", out4,
                                "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+            CHECK(link_chain("raw", out4, "OUTPUT", "iptables", &pm));
         }
     } else if (has_iptables()) {
         CHECK(apply_block_family(AF_INET, id, cg));
@@ -387,10 +415,11 @@ static int setup_trace(pid_t id, const CgroupMatch *cg) {
             char out6[64];
             get_chain_name(out6, sizeof(out6), "TR_OUT", id, true);
             g_ctx.created_resources |= RES_V6_TR;
-            CHECK(init_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
+            CHECK(create_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
             CHECK(apply_bypass_rules(out6, "raw", "ip6tables"));
             CHECK(cmd_run_args(false, "ip6tables", "-w", "-t", "raw", "-A", out6,
                                "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+            CHECK(link_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
         } else if (g_ctx.ipv6_only) {
             log_error("IPv6 support requested (--ipv6-only) but ip6tables not available.");
             return -1;
@@ -430,12 +459,9 @@ int setup_iptables(void) {
     CgroupMatch cg;
     init_cgroup_match(&cg, id);
 
-    char mark_hex[32];
-    snprintf(mark_hex, sizeof(mark_hex), "0x%x", id + TPROXY_MARK_OFFSET);
-
     switch (g_ctx.mode) {
         case MODE_REDIRECT: return setup_redirect(id, &cg);
-        case MODE_TPROXY:   return setup_tproxy(id, &cg, mark_hex);
+        case MODE_TPROXY:   return setup_tproxy(id, &cg);
         case MODE_TRACE:    return setup_trace(id, &cg);
         case MODE_DIRECT:   return setup_direct(id, &cg);
     }
@@ -450,8 +476,9 @@ void cleanup_iptables(void) {
     init_cgroup_match(&cg, id);
     ParentMatch cg_pm = { .use_mark = false, .cg = &cg, .mark_hex = NULL };
 
+    int mark = get_tproxy_mark(id);
     char mark_hex[32];
-    snprintf(mark_hex, sizeof(mark_hex), "0x%x", id + TPROXY_MARK_OFFSET);
+    snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
     ParentMatch mark_pm = { .use_mark = true, .cg = NULL, .mark_hex = mark_hex };
 
     typedef struct {
@@ -489,10 +516,10 @@ void cleanup_iptables(void) {
     }
 
     if (g_ctx.created_resources & RES_V4_TP_ROUTE) {
-        cleanup_tproxy_routing(g_ctx.tproxy_mark, AF_INET);
+        cleanup_tproxy_routing(mark, AF_INET);
     }
     if (g_ctx.created_resources & RES_V6_TP_ROUTE) {
-        cleanup_tproxy_routing(g_ctx.tproxy_mark, AF_INET6);
+        cleanup_tproxy_routing(mark, AF_INET6);
     }
     g_ctx.created_resources = 0;
 }

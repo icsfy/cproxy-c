@@ -25,6 +25,9 @@ wait_for_port() {
     return 1
 }
 
+BASELINE_RULES_V4=$(ip rule show 2>/dev/null || true)
+BASELINE_RULES_V6=$(ip -6 rule show 2>/dev/null || true)
+
 assert_clean_state() {
     local label=$1
     local leaked_chains=""
@@ -37,11 +40,17 @@ assert_clean_state() {
     done
     local leaked_cgroups
     leaked_cgroups=$(find /sys/fs/cgroup -maxdepth 6 -type d -name 'cproxy-*' 2>/dev/null || true)
+    local cur_rules_v4 cur_rules_v6 leaked_rules=""
+    cur_rules_v4=$(ip rule show 2>/dev/null || true)
+    cur_rules_v6=$(ip -6 rule show 2>/dev/null || true)
+    [ "$cur_rules_v4" != "$BASELINE_RULES_V4" ] && leaked_rules+="v4 rules changed:"$'\n'"$cur_rules_v4"$'\n'
+    [ "$cur_rules_v6" != "$BASELINE_RULES_V6" ] && leaked_rules+="v6 rules changed:"$'\n'"$cur_rules_v6"$'\n'
 
-    if [ -n "$leaked_chains" ] || [ -n "$leaked_cgroups" ]; then
+    if [ -n "$leaked_chains" ] || [ -n "$leaked_cgroups" ] || [ -n "$leaked_rules" ]; then
         log_error "FAIL: Leaked resources detected after $label"
         [ -n "$leaked_chains" ] && echo "Leaked chains:" && echo "$leaked_chains"
         [ -n "$leaked_cgroups" ] && echo "Leaked cgroups:" && echo "$leaked_cgroups"
+        [ -n "$leaked_rules" ] && echo "Leaked ip rules:" && echo "$leaked_rules"
         exit 1
     fi
 }
@@ -363,8 +372,8 @@ if [ $ATTACHED -ne 1 ]; then
     exit 1
 fi
 
-# Give iptables setup a brief moment to complete after cgroup assignment
-sleep 0.3
+# Rules are installed before the PID enters the cgroup, so new connections are
+# proxied immediately without needing a post-attach sleep.
 kill -USR1 "$ATTACH_HELPER_PID"
 for i in {1..50}; do
     [ -s "$WORK_DIR/attach_result.txt" ] && break
