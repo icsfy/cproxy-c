@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import argparse
+import errno
+import os
 import socket
 import struct
 import sys
@@ -43,23 +46,43 @@ def build_dns_response(query_data):
         counts = b"\x00\x01\x00\x00\x00\x00\x00\x00"
         return tx_id + flags + counts + question_section
 
-def start_udp_server(port):
+def create_udp_socket(port, reuse_addr):
     """
-    Starts a UDP server to test DNS redirection.
+    Creates and binds a UDP socket for DNS redirection.
     """
     try:
         s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
         s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        is_v6 = True
+    except OSError as e:
+        if e.errno != errno.EAFNOSUPPORT:
+            raise
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        is_v6 = False
+
+    try:
+        if reuse_addr:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             # IP_RECVORIGDSTADDR = 20, IPV6_RECVORIGDSTADDR = 74
             s.setsockopt(socket.SOL_IP, 20, 1)
-            s.setsockopt(socket.IPPROTO_IPV6, 74, 1)
             s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
-            s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
-        except Exception:
+            if is_v6:
+                s.setsockopt(socket.IPPROTO_IPV6, 74, 1)
+                s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
+        except OSError:
             pass
-        s.bind(('::', port))
+        s.bind(('::', port) if is_v6 else ('0.0.0.0', port))
+    except Exception:
+        s.close()
+        raise
+    return s
+
+def serve_udp(s, port):
+    """
+    Serves a bound UDP socket to test DNS redirection.
+    """
+    try:
         print(f"UDP server listening on port {port} (DNS Mock)...")
         while True:
             # We need enough space for IPv6 address in ancdata
@@ -123,23 +146,84 @@ def build_http_response(tag):
         + body
     )
 
-def start_tproxy(port, tag):
+def create_tcp_socket(mode, port, reuse_addr):
     """
-    Starts a TProxy server for IPv4 and IPv6.
+    Creates, binds, and starts listening on a TCP socket for the given mode.
+    """
+    if mode == "tproxy":
+        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            if reuse_addr:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
+                s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
+            except PermissionError:
+                print("Error: IP_TRANSPARENT requires root privileges or CAP_NET_ADMIN.")
+                sys.exit(1)
+            s.bind(('::', port))
+            s.listen(5)
+        except Exception:
+            s.close()
+            raise
+        return s
+    elif mode == "redirect":
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if reuse_addr:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', port))
+            s.listen(5)
+        except Exception:
+            s.close()
+            raise
+        return s
+    else:
+        raise ValueError(f"Unknown mode '{mode}'")
+
+def bind_sockets(mode, requested_port, max_attempts=32):
+    """
+    Binds both TCP and UDP sockets to the same port.
+    When requested_port is 0, asks the kernel for a free port and retries if
+    the matching UDP port happens to be busy.
+    """
+    reuse_addr = (requested_port != 0)
+    attempts = max_attempts if requested_port == 0 else 1
+    rejected = []
+    last_err = None
+    try:
+        for _ in range(attempts):
+            tcp_sock = create_tcp_socket(mode, requested_port, reuse_addr)
+            actual_port = tcp_sock.getsockname()[1]
+            try:
+                udp_sock = create_udp_socket(actual_port, reuse_addr)
+                return tcp_sock, udp_sock, actual_port
+            except OSError as e:
+                last_err = e
+                if requested_port != 0 or e.errno != errno.EADDRINUSE:
+                    tcp_sock.close()
+                    raise
+                # Hold onto conflicted TCP sockets during retries so the kernel
+                # does not reassign the same port before we finish picking one.
+                rejected.append(tcp_sock)
+        raise last_err
+    finally:
+        for s in rejected:
+            s.close()
+
+def write_port_file(port_file, port):
+    tmp_path = f"{port_file}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="ascii") as f:
+        f.write(f"{port}\n")
+    os.chmod(tmp_path, 0o644)
+    os.replace(tmp_path, port_file)
+
+def serve_tproxy(s, port, tag):
+    """
+    Serves a bound TProxy TCP socket for IPv4 and IPv6.
     """
     try:
-        s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
-            s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
-        except PermissionError:
-            print("Error: IP_TRANSPARENT requires root privileges or CAP_NET_ADMIN.")
-            sys.exit(1)
-
-        s.bind(('::', port))
-        s.listen(5)
         print(f"TProxy server listening on port {port} (tag={tag})...")
         response = build_http_response(tag)
 
@@ -154,15 +238,11 @@ def start_tproxy(port, tag):
     except Exception as e:
         print(f"Error: {e}")
 
-def start_redirect(port, tag):
+def serve_redirect(s, port, tag):
     """
-    Starts a REDIRECT mode server.
+    Serves a bound REDIRECT mode TCP socket.
     """
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(('0.0.0.0', port))
-        s.listen(5)
         print(f"Redirect server listening on port {port} (tag={tag})...")
         response = build_http_response(tag)
 
@@ -185,21 +265,32 @@ def start_redirect(port, tag):
         print(f"Error: {e}")
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
-        print("Usage: python3 test_proxy.py <mode> <port> [tag]")
+    parser = argparse.ArgumentParser(description="Mock proxy server for cproxy e2e tests")
+    parser.add_argument("mode", type=str.lower, choices=["tproxy", "redirect"])
+    parser.add_argument("port", type=int, help="Port to bind (0 for kernel-assigned ephemeral port)")
+    parser.add_argument("tag", nargs="?", default=None, help="Response tag (default: port:<actual_port>)")
+    parser.add_argument("--port-file", dest="port_file", default=None,
+                        help="Atomically write the bound port to this file once listening")
+    args = parser.parse_args()
+
+    if not (0 <= args.port <= 65535):
+        parser.error("port must be between 0 and 65535")
+
+    try:
+        tcp_sock, udp_sock, actual_port = bind_sockets(args.mode, args.port)
+    except OSError as e:
+        print(f"Error binding sockets: {e}")
         sys.exit(1)
 
-    mode = sys.argv[1].lower()
-    port = int(sys.argv[2])
-    tag = sys.argv[3] if len(sys.argv) >= 4 else f"port:{port}"
+    tag = args.tag if args.tag is not None else f"port:{actual_port}"
 
-    udp_thread = threading.Thread(target=start_udp_server, args=(port,), daemon=True)
+    udp_thread = threading.Thread(target=serve_udp, args=(udp_sock, actual_port), daemon=True)
     udp_thread.start()
 
-    if mode == "tproxy":
-        start_tproxy(port, tag)
-    elif mode == "redirect":
-        start_redirect(port, tag)
+    if args.port_file:
+        write_port_file(args.port_file, actual_port)
+
+    if args.mode == "tproxy":
+        serve_tproxy(tcp_sock, actual_port, tag)
     else:
-        print(f"Error: Unknown mode '{mode}'")
-        sys.exit(1)
+        serve_redirect(tcp_sock, actual_port, tag)

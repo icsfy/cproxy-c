@@ -1,7 +1,6 @@
 #!/bin/bash
 
 # Configuration
-PROXY_PORT=1080
 # Use a dummy IP that doesn't exist but will be intercepted by our mock DNS/Proxy
 TEST_URL="http://10.254.254.254"
 TEST_URL_V6="http://[fc00::1]"
@@ -16,10 +15,21 @@ NC='\033[0m'
 log_info() { printf "\r${GREEN}[INFO]${NC} %s\n" "$1"; }
 log_error() { printf "\r${RED}[ERROR]${NC} %s\n" "$1"; }
 
-wait_for_port() {
-    local port=$1
+wait_for_port_file() {
+    local port_file=$1
+    local pid=$2
+    local port=""
     for i in {1..50}; do
-        if nc -z 127.0.0.1 $port >/dev/null 2>&1; then return 0; fi
+        if [ -s "$port_file" ]; then
+            port=$(cat "$port_file" 2>/dev/null || true)
+            if [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]; then
+                echo "$port"
+                return 0
+            fi
+        fi
+        if [ -n "$pid" ] && [ -r "/proc/$pid/status" ] && grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null; then
+            return 1
+        fi
         sleep 0.1
     done
     return 1
@@ -75,13 +85,18 @@ run_test() {
     local mode=$1
     log_info "Testing mode: $mode"
 
-    # Start proxy server in background with distinct 'outer' tag
-    sudo rm -f "$WORK_DIR/proxy.log"
-    setsid sudo python3 -u test_proxy.py "$mode" $PROXY_PORT outer > "$WORK_DIR/proxy.log" 2>&1 &
+    # Start proxy server in background on a kernel-assigned port with distinct 'outer' tag
+    sudo rm -f "$WORK_DIR/proxy.log" "$WORK_DIR/proxy.port"
+    setsid sudo python3 -u test_proxy.py "$mode" 0 outer --port-file "$WORK_DIR/proxy.port" > "$WORK_DIR/proxy.log" 2>&1 &
     PROXY_PID=$!
 
-    # Wait for proxy to start
-    wait_for_port $PROXY_PORT || { log_error "Proxy server failed to start on port $PROXY_PORT"; exit 1; }
+    # Wait for proxy to bind and report its port
+    PROXY_PORT=$(wait_for_port_file "$WORK_DIR/proxy.port" "$PROXY_PID") || {
+        log_error "Proxy server failed to start"
+        cat "$WORK_DIR/proxy.log"
+        exit 1
+    }
+    log_info "Mock $mode proxy listening on ephemeral port $PROXY_PORT"
 
     # 1. Basic TCP Redirection Test
     log_info "Testing basic TCP redirection..."
@@ -159,13 +174,18 @@ run_test() {
 
     # 5. Inbound Connection (Server) Test
     log_info "Testing inbound connection bypass (Server Mode)..."
-    SERVER_PORT=$((PROXY_PORT + 1000))
+    rm -f "$WORK_DIR/server.port"
     cat << 'EOF' > "$WORK_DIR/test_server.py"
-import socket, sys
+import os, socket, sys
+port_file = sys.argv[1]
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('127.0.0.1', int(sys.argv[1])))
+s.bind(('127.0.0.1', 0))
 s.listen(1)
+tmp = f"{port_file}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="ascii") as f:
+    f.write(f"{s.getsockname()[1]}\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, port_file)
 while True:
     try:
         conn, addr = s.accept()
@@ -175,10 +195,14 @@ while True:
         break
 EOF
     # Run the server under cproxy
-    setsid sudo ./cproxy --mode "$mode" --port $PROXY_PORT -- python3 "$WORK_DIR/test_server.py" $SERVER_PORT > /dev/null 2>&1 &
+    setsid sudo ./cproxy --mode "$mode" --port "$PROXY_PORT" -- python3 "$WORK_DIR/test_server.py" "$WORK_DIR/server.port" > /dev/null 2>&1 &
     SERVER_PID=$!
 
-    wait_for_port $SERVER_PORT || { log_error "Test server failed to start"; sudo kill -- -$SERVER_PID 2>/dev/null; exit 1; }
+    SERVER_PORT=$(wait_for_port_file "$WORK_DIR/server.port" "$SERVER_PID") || {
+        log_error "Test server failed to start"
+        sudo kill -- -$SERVER_PID 2>/dev/null
+        exit 1
+    }
 
     # Test from outside
     OUTPUT=$(curl -s -m 5 http://127.0.0.1:$SERVER_PORT)
@@ -194,14 +218,18 @@ EOF
     sudo kill -- -$SERVER_PID 2>/dev/null
     wait $SERVER_PID 2>/dev/null
     SERVER_PID=""
-    rm -f "$WORK_DIR/test_server.py"
+    rm -f "$WORK_DIR/test_server.py" "$WORK_DIR/server.port"
 
     # 6. Proxy Chaining (Nested cproxy) Test - verify INNER proxy intercepts, not outer!
     log_info "Testing proxy chaining (nested cproxy)..."
-    INNER_PORT=$((PROXY_PORT + 2000))
-    setsid sudo python3 -u test_proxy.py "$mode" $INNER_PORT inner >> "$WORK_DIR/proxy_inner.log" 2>&1 &
+    sudo rm -f "$WORK_DIR/proxy_inner.log" "$WORK_DIR/proxy_inner.port"
+    setsid sudo python3 -u test_proxy.py "$mode" 0 inner --port-file "$WORK_DIR/proxy_inner.port" > "$WORK_DIR/proxy_inner.log" 2>&1 &
     INNER_PROXY_PID=$!
-    wait_for_port $INNER_PORT || { log_error "Inner proxy failed to start"; exit 1; }
+    INNER_PORT=$(wait_for_port_file "$WORK_DIR/proxy_inner.port" "$INNER_PROXY_PID") || {
+        log_error "Inner proxy failed to start"
+        cat "$WORK_DIR/proxy_inner.log"
+        exit 1
+    }
 
     # Run nested: curl -> inner_cproxy -> outer_cproxy. The inner rule MUST intercept first.
     OUTPUT=$(sudo ./cproxy --mode "$mode" --port $PROXY_PORT -- sudo ./cproxy --mode "$mode" --port $INNER_PORT -- curl -s -m 5 $TEST_URL)
@@ -233,6 +261,7 @@ EOF
     sudo kill -- -$PROXY_PID 2>/dev/null
     wait $PROXY_PID 2>/dev/null
     PROXY_PID=""
+    PROXY_PORT=""
     assert_clean_state "$mode mode suite"
     sleep 0.2
 }
@@ -290,13 +319,18 @@ fi
 
 # Test direct TCP connectivity (without running any proxy)
 log_info "Testing direct outbound connection without proxy..."
-DIRECT_PORT=19999
+rm -f "$WORK_DIR/direct.port"
 cat << 'EOF' > "$WORK_DIR/test_direct_server.py"
-import socket, sys
+import os, socket, sys
+port_file = sys.argv[1]
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('127.0.0.1', int(sys.argv[1])))
+s.bind(('127.0.0.1', 0))
 s.listen(1)
+tmp = f"{port_file}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="ascii") as f:
+    f.write(f"{s.getsockname()[1]}\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, port_file)
 while True:
     try:
         conn, addr = s.accept()
@@ -305,9 +339,13 @@ while True:
     except Exception:
         break
 EOF
-setsid python3 "$WORK_DIR/test_direct_server.py" $DIRECT_PORT > /dev/null 2>&1 &
+setsid python3 "$WORK_DIR/test_direct_server.py" "$WORK_DIR/direct.port" > /dev/null 2>&1 &
 DIRECT_SERVER_PID=$!
-wait_for_port $DIRECT_PORT || { log_error "Direct test server failed to start"; kill -- -$DIRECT_SERVER_PID 2>/dev/null; exit 1; }
+DIRECT_PORT=$(wait_for_port_file "$WORK_DIR/direct.port" "$DIRECT_SERVER_PID") || {
+    log_error "Direct test server failed to start"
+    kill -- -$DIRECT_SERVER_PID 2>/dev/null
+    exit 1
+}
 
 OUTPUT=$(sudo ./cproxy --mode direct -- curl -s -m 5 http://127.0.0.1:$DIRECT_PORT)
 if [[ "$OUTPUT" == *"direct connection works!"* ]]; then
@@ -324,9 +362,14 @@ DIRECT_SERVER_PID=""
 
 # Test --pid attach mode live (proxy new connections, clean detach, restore original cgroup)
 log_info "Testing --pid attach mode and clean cgroup restoration..."
-setsid sudo python3 -u test_proxy.py redirect $PROXY_PORT attach-test > "$WORK_DIR/proxy_attach.log" 2>&1 &
+sudo rm -f "$WORK_DIR/proxy_attach.log" "$WORK_DIR/proxy_attach.port"
+setsid sudo python3 -u test_proxy.py redirect 0 attach-test --port-file "$WORK_DIR/proxy_attach.port" > "$WORK_DIR/proxy_attach.log" 2>&1 &
 PROXY_PID=$!
-wait_for_port $PROXY_PORT || { log_error "Attach test proxy failed to start"; exit 1; }
+PROXY_PORT=$(wait_for_port_file "$WORK_DIR/proxy_attach.port" "$PROXY_PID") || {
+    log_error "Attach test proxy failed to start"
+    cat "$WORK_DIR/proxy_attach.log"
+    exit 1
+}
 
 cat << 'EOF' > "$WORK_DIR/attach_helper.py"
 import os, signal, sys, time, urllib.request
@@ -444,11 +487,12 @@ ATTACH_HELPER_PID=""
 sudo kill -- -$PROXY_PID 2>/dev/null
 wait $PROXY_PID 2>/dev/null
 PROXY_PID=""
+PROXY_PORT=""
 assert_clean_state "--pid attach & crash recovery"
 
 # Test SIGTERM clean shutdown in spawn mode
 log_info "Testing SIGTERM clean shutdown in spawn mode..."
-sudo ./cproxy --mode redirect --port $PROXY_PORT -- sleep 30 > /dev/null 2>&1 &
+sudo ./cproxy --mode redirect -- sleep 30 > /dev/null 2>&1 &
 TERM_CPROXY_PID=$!
 sleep 0.4
 ACTUAL_TERM_PID=$(pgrep -P "$TERM_CPROXY_PID" 2>/dev/null | head -n 1 || true)
