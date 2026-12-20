@@ -73,6 +73,11 @@ def create_udp_socket(port, reuse_addr):
         except OSError:
             pass
         s.bind(('::', port) if is_v6 else ('0.0.0.0', port))
+        if not reuse_addr:
+            # Enable SO_REUSEADDR after binding so bind() still rejects busy ports,
+            # while serve_udp() can bind resp_s to orig_dst (e.g. 127.0.0.1:port in
+            # redirect mode) so conntrack reverse-NATs non-loopback DNS replies.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     except Exception:
         s.close()
         raise
@@ -120,15 +125,14 @@ def serve_udp(s, port):
                         # Convert 2-tuple to 4-tuple for AF_INET6 socket (unlikely here but for completeness)
                         target_addr = (addr[0], addr[1], 0, 0)
 
-                    resp_s = socket.socket(family, socket.SOCK_DGRAM)
-                    resp_s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    if family == socket.AF_INET:
-                        resp_s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
-                    else:
-                        resp_s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
-                    resp_s.bind(orig_dst)
-                    resp_s.sendto(response, target_addr)
-                    resp_s.close()
+                    with socket.socket(family, socket.SOCK_DGRAM) as resp_s:
+                        resp_s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        if family == socket.AF_INET:
+                            resp_s.setsockopt(socket.SOL_IP, IP_TRANSPARENT, 1)
+                        else:
+                            resp_s.setsockopt(socket.IPPROTO_IPV6, IP_TRANSPARENT, 1)
+                        resp_s.bind(orig_dst)
+                        resp_s.sendto(response, target_addr)
                     continue
                 except Exception as e:
                     print(f"Spoofing failed: {e}")

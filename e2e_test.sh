@@ -142,6 +142,19 @@ run_test() {
         exit 1
     fi
 
+    if [[ "$mode" == "redirect" ]]; then
+        log_info "Testing redirect DNS + TCP with non-loopback nameserver..."
+        printf 'nameserver 1.1.1.1\n' > "$WORK_DIR/nonloopback_resolv.conf"
+        OUTPUT=$(sudo ./cproxy --mode "$mode" --port "$PROXY_PORT" --redirect-dns --resolvconf "$WORK_DIR/nonloopback_resolv.conf" -- curl -v -s -m 5 http://cproxy.test 2>&1)
+        if [[ "$OUTPUT" == *"cproxy works! (outer)"* ]]; then
+            log_info "PASS: $mode mode DNS + TCP works with non-loopback nameserver"
+        else
+            log_error "FAIL: $mode mode DNS + TCP failed with non-loopback nameserver"
+            echo "Output: $OUTPUT"
+            exit 1
+        fi
+    fi
+
     # 3. Privilege Drop Verification
     log_info "Verifying privilege dropping..."
     # Check if 'whoami' returns the original user, not root
