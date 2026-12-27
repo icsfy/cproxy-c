@@ -52,9 +52,10 @@ static int add_pid_to_cgroup(pid_t pid, const char *path) {
     return (close_res == 0) ? 0 : -1;
 }
 
-static void move_pids_to_parent(const char *cgroup_path, const char *parent_path) {
+static int read_cgroup_pids(const char *cgroup_path, pid_t **pids_out) {
+    *pids_out = NULL;
     FILE *f = open_cgroup_procs(cgroup_path, "r");
-    if (!f) return;
+    if (!f) return 0;
 
     pid_t *pids = NULL;
     int count = 0;
@@ -77,7 +78,13 @@ static void move_pids_to_parent(const char *cgroup_path, const char *parent_path
         }
     }
     fclose(f);
+    *pids_out = pids;
+    return count;
+}
 
+static void move_pids_to_parent(const char *cgroup_path, const char *parent_path) {
+    pid_t *pids = NULL;
+    int count = read_cgroup_pids(cgroup_path, &pids);
     for (int i = 0; i < count; i++) {
         add_pid_to_cgroup(pids[i], parent_path);
     }
@@ -248,6 +255,17 @@ int is_cgroup_empty(void) {
     return empty;
 }
 
+static void signal_cgroup_processes_at(const char *cg_path, int sig, pid_t exclude_pid) {
+    pid_t *pids = NULL;
+    int count = read_cgroup_pids(cg_path, &pids);
+    for (int i = 0; i < count; i++) {
+        if (pids[i] != exclude_pid && is_pid_alive(pids[i])) {
+            kill(pids[i], sig);
+        }
+    }
+    free(pids);
+}
+
 static void kill_cgroup_processes_at(const char *cg_path) {
     // 1. Try atomic cgroup.kill (cgroup v2 on Linux 5.14+)
     char kill_file[PATH_MAX + 64];
@@ -262,17 +280,13 @@ static void kill_cgroup_processes_at(const char *cg_path) {
     }
 
     // 2. Fallback: sweep cgroup.procs / tasks and kill all remaining processes
-    f = open_cgroup_procs(cg_path, "r");
-    if (f) {
-        char buf[32];
-        while (fgets(buf, sizeof(buf), f)) {
-            pid_t pid = (pid_t)strtol(buf, NULL, 10);
-            if (pid > 0 && is_pid_alive(pid)) {
-                kill(pid, SIGKILL);
-            }
-        }
-        fclose(f);
-    }
+    signal_cgroup_processes_at(cg_path, SIGKILL, 0);
+}
+
+void signal_cgroup_processes(int sig, pid_t exclude_pid) {
+    if (!g_ctx.cgroup_created || g_ctx.cgroup_path[0] == '\0') return;
+    if (g_ctx.dry_run) return;
+    signal_cgroup_processes_at(g_ctx.cgroup_path, sig, exclude_pid);
 }
 
 void kill_cgroup_processes(void) {
@@ -337,24 +351,21 @@ static void cleanup_stale_cgroups_recursive(const char *base_path, int depth) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
+        if (entry->d_type != DT_DIR && entry->d_type != DT_UNKNOWN) {
+            continue;
+        }
 
         char *path = NULL;
         if (asprintf(&path, "%s/%s", base_path, entry->d_name) == -1) {
             continue;
         }
 
-        bool is_dir = false;
-        if (entry->d_type == DT_DIR) {
-            is_dir = true;
-        } else if (entry->d_type == DT_UNKNOWN) {
+        if (entry->d_type == DT_UNKNOWN) {
             struct stat st;
-            if (lstat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
-                is_dir = true;
+            if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                free(path);
+                continue;
             }
-        }
-        if (!is_dir) {
-            free(path);
-            continue;
         }
 
         // Depth-first traversal so nested cproxy-* cgroups are cleaned before parents

@@ -359,17 +359,26 @@ static int run_spawn_mode(pid_t child_pid, int sync_wr_fd, const struct sigactio
         if (r == -1 && errno != EINTR) break;
     }
 
-    if (!g_keep_running && !child_reaped) {
-        kill(child_pid, SIGTERM);
-        int wait_attempts = 30; // 3 seconds
+    if (!g_keep_running && (!child_reaped || !is_cgroup_empty())) {
+        if (!child_reaped) {
+            kill(child_pid, SIGTERM);
+        }
+        signal_cgroup_processes(SIGTERM, child_pid);
+
+        int wait_attempts = 150; // 3 seconds (150 * 20ms)
         while (wait_attempts-- > 0) {
-            pid_t r = waitpid(child_pid, &status, WNOHANG);
-            if (r == child_pid) {
-                child_reaped = true;
+            if (!child_reaped) {
+                pid_t r = waitpid(child_pid, &status, WNOHANG);
+                if (r == child_pid) {
+                    child_reaped = true;
+                } else if (r == -1 && errno != EINTR) {
+                    break;
+                }
+            }
+            if (child_reaped && is_cgroup_empty()) {
                 break;
             }
-            if (r == -1 && errno != EINTR) break;
-            usleep(100000);
+            usleep(20000);
         }
         if (!child_reaped) {
             log_warn("Child process did not exit after SIGTERM, sending SIGKILL...");
@@ -378,7 +387,9 @@ static int run_spawn_mode(pid_t child_pid, int sync_wr_fd, const struct sigactio
             while ((r = waitpid(child_pid, &status, 0)) == -1 && errno == EINTR);
             if (r == child_pid) child_reaped = true;
         }
-        kill_cgroup_processes();
+        if (!is_cgroup_empty()) {
+            kill_cgroup_processes();
+        }
     }
 
     // Direct child is gone: allow Ctrl+C to interrupt lingering-grandchild drain wait.
@@ -575,7 +586,7 @@ int main(int argc, char *argv[]) {
                 while (waitpid(child_pid, &status, 0) == -1 && errno == EINTR);
             }
         }
-        return 1;
+        return (!g_keep_running && g_term_sig) ? (128 + (int)g_term_sig) : 1;
     }
 
     if (is_attaching) {

@@ -48,4 +48,5 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 
 # Installation
-install(TARGETS cproxy DESTINATION bin)
+include(GNUInstallDirs)
+install(TARGETS cproxy RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

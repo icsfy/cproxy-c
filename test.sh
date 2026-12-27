@@ -685,4 +685,15 @@ if ! kill -0 4194303 2>/dev/null; then
     fi
 fi
 
+# 45. sudo -E preserves custom HOME while default sudo restores user's passwd HOME
+ORIG_USER_HOME=$(getent passwd "$(id -un)" | cut -d: -f6)
+DEFAULT_SUDO_HOME=$(sudo ./cproxy --mode direct -- sh -c 'echo "$HOME"')
+PRESERVED_SUDO_HOME=$(HOME=/tmp/cproxy_sudo_e_home sudo --preserve-env=HOME ./cproxy --mode direct -- sh -c 'echo "$HOME"')
+if [ "$DEFAULT_SUDO_HOME" = "$ORIG_USER_HOME" ] && [ "$PRESERVED_SUDO_HOME" = "/tmp/cproxy_sudo_e_home" ]; then
+    echo "[PASS] Default sudo restores HOME while sudo -E preserves custom HOME"
+else
+    echo "[FAIL] sudo HOME handling check failed (default='$DEFAULT_SUDO_HOME', expected='$ORIG_USER_HOME', preserved='$PRESERVED_SUDO_HOME')"
+    exit 1
+fi
+
 echo "All basic tests passed!"

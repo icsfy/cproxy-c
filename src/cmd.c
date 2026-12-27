@@ -182,8 +182,10 @@ static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
         }
 
         if (exit_code != 0) {
-            if (!is_probe && (!silent || g_ctx.verbose)) {
-                LogLevel lvl = silent ? LOG_LEVEL_DEBUG : LOG_LEVEL_ERROR;
+            bool killed_by_term_sig = (!g_keep_running && g_term_sig != 0 &&
+                                       WIFSIGNALED(status) && WTERMSIG(status) == (int)g_term_sig);
+            if (!is_probe && ((!silent && !killed_by_term_sig) || g_ctx.verbose)) {
+                LogLevel lvl = (silent || killed_by_term_sig) ? LOG_LEVEL_DEBUG : LOG_LEVEL_ERROR;
                 if (!need_log) cmd_format_for_log(cmd, log_buf, sizeof(log_buf));
                 if (WIFEXITED(status)) {
                     log_msg(lvl, "Command returned %d: %s", exit_code, log_buf);

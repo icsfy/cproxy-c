@@ -797,6 +797,8 @@ static void cleanup_chains_in_table(const char *table, const char *ipt_cmd) {
                 log_info("[DRY-RUN] Would remove stale chain: %s (table: %s)", stale_chains[i], table);
             } else if (rc == 0) {
                 log_info("Removed stale chain: %s (table: %s)", stale_chains[i], table);
+            } else {
+                log_warn("Failed to remove stale chain: %s (table: %s)", stale_chains[i], table);
             }
             free(stale_chains[i]);
         }

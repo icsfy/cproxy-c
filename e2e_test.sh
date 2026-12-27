@@ -178,6 +178,7 @@ run_test() {
         else
             log_error "FAIL: $mode mode IPv6 failed"
             echo "Output: $OUTPUT"
+            exit 1
         fi
     else
         log_info "Skipping IPv6 test: No IPv6 default route found"
@@ -561,5 +562,68 @@ else
     exit 1
 fi
 assert_clean_state "startup SIGINT spawn shutdown"
+
+# Test SIGTERM propagation to cgroup grandchildren inside a shell wrapper script
+log_info "Testing graceful SIGTERM propagation to wrapped cgroup descendants..."
+GRANDCHILD_TERM_OUT=$(sudo python3 - << 'EOF'
+import signal, subprocess
+
+p = subprocess.Popen(
+    [
+        "./cproxy", "--mode", "direct", "--",
+        "bash", "-c",
+        "python3 -c 'import signal,sys,time; signal.signal(signal.SIGTERM, lambda *a: (print(\"GRANDCHILD_GRACEFUL_TERM\", flush=True), sys.exit(0))); print(\"READY\", flush=True); time.sleep(30)'; echo AFTER"
+    ],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+ready = p.stdout.readline().strip()
+p.send_signal(signal.SIGTERM)
+out, err = p.communicate(timeout=10)
+print(f"ready={ready}|rc={p.returncode}|out={out.strip()}")
+EOF
+)
+if [[ "$GRANDCHILD_TERM_OUT" == *"ready=READY|"* ]] && [[ "$GRANDCHILD_TERM_OUT" == *"out=GRANDCHILD_GRACEFUL_TERM"* ]]; then
+    log_info "PASS: SIGTERM propagates gracefully to cgroup descendants before SIGKILL"
+else
+    log_error "FAIL: Grandchild did not receive graceful SIGTERM ($GRANDCHILD_TERM_OUT)"
+    exit 1
+fi
+assert_clean_state "SIGTERM grandchild propagation"
+
+# Test startup SIGINT in --pid attach mode (clean 130 exit, no spurious [ERROR] logs)
+log_info "Testing startup SIGINT handling during --pid attach setup..."
+sleep 30 &
+ATTACH_HELPER_PID=$!
+ATTACH_SIGINT_RC=$(sudo python3 - "$ATTACH_HELPER_PID" "$WORK_DIR/sigint_attach.log" << 'EOF'
+import os, signal, subprocess, sys, time
+
+target_pid, log_path = sys.argv[1], sys.argv[2]
+bypass = ",".join(f"10.98.{i // 256}.{i % 256}" for i in range(600))
+with open(log_path, "w") as lf:
+    p = subprocess.Popen(
+        ["./cproxy", "--mode", "tproxy", "--port", "1080", "--override-dns", "1.1.1.1", "--bypass", bypass, "--pid", target_pid],
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    time.sleep(0.015)
+    os.killpg(p.pid, signal.SIGINT)
+    rc = p.wait(timeout=10)
+print(rc)
+EOF
+)
+ATTACH_SIGINT_ERR=$(grep -F "[ERROR]" "$WORK_DIR/sigint_attach.log" || true)
+kill "$ATTACH_HELPER_PID" 2>/dev/null || true
+wait "$ATTACH_HELPER_PID" 2>/dev/null || true
+ATTACH_HELPER_PID=""
+if [ "$ATTACH_SIGINT_RC" = "130" ] && [ -z "$ATTACH_SIGINT_ERR" ]; then
+    log_info "PASS: Startup SIGINT in --pid attach mode exits cleanly with 130 and no [ERROR] logs"
+else
+    log_error "FAIL: Startup SIGINT in --pid attach mode failed (rc=$ATTACH_SIGINT_RC, log='$(cat "$WORK_DIR/sigint_attach.log")')"
+    exit 1
+fi
+assert_clean_state "startup SIGINT attach shutdown"
 
 log_info "All end-to-end tests passed successfully!"

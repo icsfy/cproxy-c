@@ -169,6 +169,7 @@ int init_cgroup_support(void);
 int create_cgroup(pid_t pid);
 int attach_pid_to_cgroup(pid_t pid);
 int is_cgroup_empty(void);
+void signal_cgroup_processes(int sig, pid_t exclude_pid);
 void kill_cgroup_processes(void);
 void cleanup_cgroup(void);
 void cleanup_stale_cgroups(void);

@@ -69,6 +69,7 @@ If your proxy core only supports simple REDIRECT (or you don't need UDP):
 ```bash
 sudo ./cproxy --mode redirect --port 1080 --redirect-dns -- npm install
 ```
+*Note: `--redirect-dns` redirects UDP and TCP port 53 traffic to `--dns-port` (defaulting to `--port`). If your TCP redirect proxy does not serve DNS on that port, pass `--dns-port <port>` to point at a local DNS listener or omit `--redirect-dns`.*
 
 ### 4. Single-Stack Proxying (IPv4 Only / IPv6 Only)
 If your local proxy core (such as Shadowsocks or SSH dynamic port forwarding) only listens on `127.0.0.1`, or your upstream network only has IPv4, use `-4` (`--ipv4-only`) to avoid dual-stack `ECONNREFUSED` connection failures and automatically drop IPv6 to prevent leaks:
@@ -81,7 +82,7 @@ sudo ./cproxy -6 --mode tproxy --port 1080 -- curl https://api64.ipify.org
 ```
 
 ### 5. Bypassing LAN / Localhost
-Prevent routing loops by bypassing your proxy server's IP or local subnets:
+Prevent routing loops by bypassing your proxy server's IP or local subnets (can be passed multiple times, or configured via the `CPROXY_BYPASS` environment variable when `--bypass` is omitted):
 ```bash
 sudo ./cproxy --mode tproxy --port 1080 --bypass "192.168.0.0/16,10.0.0.0/8" -- <command>
 ```
@@ -123,9 +124,10 @@ sudo ./cproxy --mode direct --override-dns 1.1.1.1 -- ./my_app
 sudo ./cproxy --no-proxy --user nobody -- ./my_service
 ```
 
-### 9. Cleaning up stale rules
-If `cproxy-c` crashes unexpectedly, clean up orphaned iptables rules and cgroups:
+### 9. Cleaning up stale rules & Inspecting plans
+If `cproxy-c` crashes unexpectedly, clean up orphaned iptables rules, policy routes, and cgroups (combine with `-D`/`--dry-run` to preview without modifying system state, or `-V`/`--verbose` on any command to inspect executed `iptables`/`ip` timings):
 ```bash
+sudo ./cproxy --clean --dry-run
 sudo ./cproxy --clean
 ```
 
@@ -144,6 +146,8 @@ If you want to inject a specific environment variable cleanly without using `sud
 ```bash
 sudo ./cproxy --mode tproxy --env ALL_PROXY=socks5://127.0.0.1:1080 -- curl http://api.ipify.org
 ```
+
+`cproxy-c` also automatically sets `CPROXY_ENV` inside the target process (`cproxy/<port>`, `cproxy/direct`, or `cproxy/trace`) so child shells, prompts, or scripts can detect active proxying.
 
 ---
 

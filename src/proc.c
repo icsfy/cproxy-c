@@ -100,7 +100,15 @@ void drop_privileges(void) {
     }
 
     if (pw) {
-        setenv("HOME", pw->pw_dir, 1);
+        // Under sudo without --user, preserve custom HOME passed via sudo -E while
+        // still fixing default sudo's HOME=/root reset for non-root users.
+        const char *cur_home = getenv("HOME");
+        bool overwrite_home = (g_ctx.run_as_user[0] != '\0') ||
+                              !cur_home || cur_home[0] == '\0' ||
+                              (target_uid != 0 && strcmp(cur_home, "/root") == 0);
+        if (overwrite_home) {
+            setenv("HOME", pw->pw_dir, 1);
+        }
         setenv("USER", pw->pw_name, 1);
         setenv("LOGNAME", pw->pw_name, 1);
         if (pw->pw_shell && pw->pw_shell[0]) {
