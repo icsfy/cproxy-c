@@ -64,6 +64,7 @@ static int append_mount(Context *ctx, char *src, char *dest) {
 
 enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
     const char *mode_str = "redirect";
+    bool port_explicit = false;
     bool dns_port_explicit = false;
     struct option long_options[] = {
         {"port", required_argument, 0, 'p'},
@@ -113,6 +114,7 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
                     return PARSE_ERR;
                 }
                 ctx->port = (int)p;
+                port_explicit = true;
                 break;
             }
             case 'l': {
@@ -181,6 +183,23 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
                 if (!res_dest) {
                     fprintf(stderr, "Error: Invalid or inaccessible mount destination: %s\n", raw_dest);
                     free(res_src);
+                    return PARSE_ERR;
+                }
+
+                struct stat st_src, st_dest;
+                if (stat(res_src, &st_src) != 0 || stat(res_dest, &st_dest) != 0) {
+                    fprintf(stderr, "Error: Failed to stat mount paths '%s' -> '%s': %s\n",
+                            res_src, res_dest, strerror(errno));
+                    free(res_src);
+                    free(res_dest);
+                    return PARSE_ERR;
+                }
+                if (S_ISDIR(st_src.st_mode) != S_ISDIR(st_dest.st_mode)) {
+                    fprintf(stderr, "Error: Mount type mismatch (cannot bind mount %s '%s' onto %s '%s')\n",
+                            S_ISDIR(st_src.st_mode) ? "directory" : "non-directory", res_src,
+                            S_ISDIR(st_dest.st_mode) ? "directory" : "non-directory", res_dest);
+                    free(res_src);
+                    free(res_dest);
                     return PARSE_ERR;
                 }
 
@@ -339,6 +358,11 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]) {
     if (ctx->run_as_user[0] != '\0' && !getpwnam(ctx->run_as_user)) {
         fprintf(stderr, "Error: User '%s' not found.\n", ctx->run_as_user);
         return PARSE_ERR;
+    }
+
+    if (port_explicit && (ctx->mode == MODE_DIRECT || ctx->mode == MODE_TRACE)) {
+        fprintf(stderr, "Warning: --port has no effect in %s mode.\n",
+                ctx->mode == MODE_DIRECT ? "direct" : "trace");
     }
 
     if (dns_port_explicit &&

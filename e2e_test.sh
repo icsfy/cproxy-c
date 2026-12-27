@@ -167,22 +167,20 @@ run_test() {
         exit 1
     fi
 
-    # 4. IPv6 Test (TProxy only for now, as Redirect drops IPv6)
-    if [[ "$mode" == "tproxy" ]]; then
-        log_info "Testing IPv6 redirection..."
-        # Check if we have a default IPv6 route or at least some way to route IPv6
-        if ip -6 route show | grep -q "default\|::/0"; then
-            OUTPUT=$(sudo ./cproxy --mode "$mode" --port $PROXY_PORT -- curl -g -s -m 5 $TEST_URL_V6)
-            if [[ "$OUTPUT" == *"cproxy works! (outer)"* ]]; then
-                log_info "PASS: $mode mode IPv6 works"
-            else
-                log_error "FAIL: $mode mode IPv6 failed"
-                echo "Output: $OUTPUT"
-                # Don't exit 1 here yet, maybe it's just environment
-            fi
+    # 4. IPv6 Test (TProxy dual-stack and Redirect -6)
+    log_info "Testing IPv6 redirection..."
+    if ip -6 route show | grep -q "default\|::/0"; then
+        local v6_flags=""
+        [[ "$mode" == "redirect" ]] && v6_flags="-6"
+        OUTPUT=$(sudo ./cproxy $v6_flags --mode "$mode" --port $PROXY_PORT -- curl -g -s -m 5 $TEST_URL_V6)
+        if [[ "$OUTPUT" == *"cproxy works! (outer)"* ]]; then
+            log_info "PASS: $mode mode IPv6 works"
         else
-            log_info "Skipping IPv6 test: No IPv6 default route found"
+            log_error "FAIL: $mode mode IPv6 failed"
+            echo "Output: $OUTPUT"
         fi
+    else
+        log_info "Skipping IPv6 test: No IPv6 default route found"
     fi
 
     # 5. Inbound Connection (Server) Test
@@ -534,5 +532,34 @@ else
     exit 1
 fi
 assert_clean_state "trace -4 mode"
+
+# Test startup SIGINT race in spawn mode (Ctrl+C delivered while netfilter setup is still running)
+log_info "Testing startup SIGINT handling during spawn setup..."
+SIGINT_RESULT=$(sudo python3 - "$WORK_DIR/sigint_startup.log" << 'EOF'
+import os, signal, subprocess, sys, time
+
+log_path = sys.argv[1]
+bypass = ",".join(f"10.99.{i // 256}.{i % 256}" for i in range(600))
+with open(log_path, "w") as lf:
+    p = subprocess.Popen(
+        ["./cproxy", "--mode", "tproxy", "--port", "1080", "--override-dns", "1.1.1.1", "--bypass", bypass, "--", "sleep", "30"],
+        stdout=lf,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    time.sleep(0.015)
+    os.killpg(p.pid, signal.SIGINT)
+    rc = p.wait(timeout=10)
+print(rc)
+EOF
+)
+SIGINT_ERR=$(grep -E "Failed to add PID to cgroup|Child sync pipe write failed" "$WORK_DIR/sigint_startup.log" || true)
+if [ "$SIGINT_RESULT" = "130" ] && [ -z "$SIGINT_ERR" ]; then
+    log_info "PASS: Startup SIGINT in spawn mode exits cleanly with 130 and no spurious errors"
+else
+    log_error "FAIL: Startup SIGINT check failed (rc=$SIGINT_RESULT, log='$(cat "$WORK_DIR/sigint_startup.log")')"
+    exit 1
+fi
+assert_clean_state "startup SIGINT spawn shutdown"
 
 log_info "All end-to-end tests passed successfully!"

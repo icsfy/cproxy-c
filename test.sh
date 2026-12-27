@@ -12,6 +12,9 @@ cleanup_test_sh() {
         sudo chmod 0755 ./cproxy 2>/dev/null || true
     fi
     sudo ip rule del fwmark 0x12345 table 74565 2>/dev/null || true
+    sudo ip rule del fwmark 0x43500100 table 1129316608 2>/dev/null || true
+    sudo iptables -w -t nat -F CP_RD_OUT_4194303 2>/dev/null || true
+    sudo iptables -w -t nat -X CP_RD_OUT_4194303 2>/dev/null || true
     [ -n "$TMP_HOSTS" ] && rm -f "$TMP_HOSTS"
     [ -n "$TMP_FIFO" ] && rm -f "$TMP_FIFO"
 }
@@ -596,6 +599,90 @@ if echo "$TPROXY_RESOLV_WARN" | grep -q "No --override-dns provided"; then
     exit 1
 else
     echo "[PASS] TProxy with --resolvconf suppresses false --override-dns warning"
+fi
+
+# 39. --mount rejects file-onto-directory and directory-onto-file type mismatches early
+sudo ./cproxy -D -M /etc/hosts:/tmp -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --mount file-onto-directory mismatch rejected early"
+else
+    echo "[FAIL] --mount file-onto-directory mismatch was accepted"
+    exit 1
+fi
+
+sudo ./cproxy -D -M /tmp:/etc/hosts -- ls > /dev/null 2>&1
+if [ $? -ne 0 ]; then
+    echo "[PASS] --mount directory-onto-file mismatch rejected early"
+else
+    echo "[FAIL] --mount directory-onto-file mismatch was accepted"
+    exit 1
+fi
+
+# 40. Unused --port in direct/trace modes emits warning
+PORT_WARN_DIRECT=$(./cproxy -D --mode direct --port 8080 -- ls 2>&1)
+PORT_WARN_TRACE=$(./cproxy -D --mode trace --port 8080 -- ls 2>&1)
+if echo "$PORT_WARN_DIRECT" | grep -q "Warning: --port has no effect in direct mode" && \
+   echo "$PORT_WARN_TRACE" | grep -q "Warning: --port has no effect in trace mode"; then
+    echo "[PASS] Unused --port emits warning in direct and trace modes"
+else
+    echo "[FAIL] Unused --port did not emit expected warnings (direct='$PORT_WARN_DIRECT', trace='$PORT_WARN_TRACE')"
+    exit 1
+fi
+
+# 41. TProxy uses high 0x43500000 mark/table prefix and --clean preserves third-party rules in that range
+TP_HIGH_MARK_OUT=$(./cproxy -D --mode tproxy -- ls 2>&1)
+if echo "$TP_HIGH_MARK_OUT" | grep -q "fwmark 0x43"; then
+    echo "[PASS] TProxy uses high mark/table offset outside 16-bit table range"
+else
+    echo "[FAIL] TProxy did not use high mark/table offset: $TP_HIGH_MARK_OUT"
+    exit 1
+fi
+
+sudo ip rule add fwmark 0x43500100 table 1129316608 2>/dev/null
+sudo ./cproxy --clean > /dev/null 2>&1
+HIGH_RULE_REMAINS=$(ip rule show | grep "1129316608")
+sudo ip rule del fwmark 0x43500100 table 1129316608 2>/dev/null
+if [ -n "$HIGH_RULE_REMAINS" ]; then
+    echo "[PASS] Stale cleanup preserves third-party rules in high mark range"
+else
+    echo "[FAIL] Stale cleanup deleted third-party rule in high mark range"
+    exit 1
+fi
+
+# 42. Same-family --bypass CIDRs are batched into a single iptables -d argument
+BATCH_BYPASS_OUT=$(./cproxy -D --bypass "10.0.0.0/8,192.168.0.0/16,172.16.0.0/12" -- ls 2>&1)
+if echo "$BATCH_BYPASS_OUT" | grep -q -- "-d 10.0.0.0/8,192.168.0.0/16,172.16.0.0/12 -j RETURN"; then
+    echo "[PASS] Same-family --bypass CIDRs are batched cleanly"
+else
+    echo "[FAIL] --bypass CIDRs were not batched: $BATCH_BYPASS_OUT"
+    exit 1
+fi
+
+# 43. Dual-stack TProxy warns when single-family --override-dns leaves loopback nameserver uncovered
+if grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.' /etc/resolv.conf 2>/dev/null; then
+    DUAL_DNS_WARN=$(./cproxy -D --mode tproxy --override-dns 2001:4860:4860::8888 -- ls 2>&1)
+    if echo "$DUAL_DNS_WARN" | grep -q "IPv4 loopback DNS queries will bypass TProxy and LEAK"; then
+        echo "[PASS] Dual-stack TProxy warns on uncovered IPv4 loopback DNS"
+    else
+        echo "[FAIL] Missing uncovered IPv4 loopback DNS warning: $DUAL_DNS_WARN"
+        exit 1
+    fi
+fi
+
+# 44. --clean --dry-run reports stale chains without removing them, and --clean removes them
+if ! kill -0 4194303 2>/dev/null; then
+    sudo iptables -w -t nat -N CP_RD_OUT_4194303
+    CLEAN_DRY_OUT=$(sudo ./cproxy --clean --dry-run 2>&1)
+    STILL_EXISTS=$(sudo iptables -w -t nat -S CP_RD_OUT_4194303 2>/dev/null || true)
+    sudo ./cproxy --clean > /dev/null 2>&1
+    AFTER_CLEAN=$(sudo iptables -w -t nat -S CP_RD_OUT_4194303 2>/dev/null || true)
+    if echo "$CLEAN_DRY_OUT" | grep -q "\[DRY-RUN\] Would remove stale chain: CP_RD_OUT_4194303" && \
+       [ -n "$STILL_EXISTS" ] && [ -z "$AFTER_CLEAN" ]; then
+        echo "[PASS] --clean --dry-run previews stale cleanup without mutating state"
+    else
+        echo "[FAIL] --clean --dry-run check failed (out='$CLEAN_DRY_OUT', before='$STILL_EXISTS', after='$AFTER_CLEAN')"
+        exit 1
+    fi
 fi
 
 echo "All basic tests passed!"

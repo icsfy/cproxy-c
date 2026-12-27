@@ -1,7 +1,7 @@
 CC ?= gcc
 CPPFLAGS += -D_GNU_SOURCE -Iinclude
 CFLAGS ?= -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2
-ALL_CFLAGS = -std=gnu99 -Wall -Wextra -Werror -fPIE $(CFLAGS) $(EXTRA_CFLAGS)
+ALL_CFLAGS = -std=gnu99 -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wformat=2 -Werror -fPIE $(CFLAGS) $(EXTRA_CFLAGS)
 LDFLAGS ?= -Wl,-z,relro,-z,now -pie
 ALL_LDFLAGS = $(LDFLAGS) $(EXTRA_LDFLAGS)
 PREFIX ?= /usr/local

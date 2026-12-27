@@ -182,10 +182,10 @@ bool is_loopback_ip(const char *ip) {
     return false;
 }
 
-bool has_loopback_nameserver(void) {
+unsigned int get_loopback_nameserver_families(void) {
     FILE *f = fopen("/etc/resolv.conf", "r");
-    if (!f) return false;
-    bool found = false;
+    if (!f) return 0;
+    unsigned int families = 0;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
@@ -201,12 +201,18 @@ bool has_loopback_nameserver(void) {
         }
         ip[i] = '\0';
         if (is_loopback_ip(ip)) {
-            found = true;
-            break;
+            if (is_valid_ipv4(ip)) {
+                families |= LOOPBACK_NS_V4;
+            } else if (is_valid_ipv6(ip)) {
+                families |= LOOPBACK_NS_V6;
+            }
+            if (families == (LOOPBACK_NS_V4 | LOOPBACK_NS_V6)) {
+                break;
+            }
         }
     }
     fclose(f);
-    return found;
+    return families;
 }
 
 int is_pid_alive(pid_t pid) {

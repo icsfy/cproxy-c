@@ -23,13 +23,19 @@
 #include <sys/prctl.h>
 
 #define CPROXY_VERSION "1.4.0"
-#define TPROXY_MARK_OFFSET 10000
+#define TPROXY_MARK_OFFSET 0x43500000U
+#define TPROXY_LEGACY_MARK_OFFSET 10000U
 #define MAX_LINUX_PID 4194304
 #define CMD_MAX_ARGS 64
 #define MAX_BYPASS_RULES 1024
 
 enum Mode { MODE_REDIRECT, MODE_TPROXY, MODE_TRACE, MODE_DIRECT };
 enum ParseResult { PARSE_OK = 0, PARSE_EXIT = 1, PARSE_ERR = -1 };
+
+enum {
+    LOOPBACK_NS_V4 = 1U << 0,
+    LOOPBACK_NS_V6 = 1U << 1,
+};
 
 enum {
     RES_V4_RD       = 1U << 0,
@@ -81,6 +87,7 @@ typedef struct {
     int bypass_count;
     pid_t instance_pid;
     pid_t target_pid;
+    int target_pidfd;
     bool is_attaching;
     bool verbose;
     bool dry_run;
@@ -147,7 +154,7 @@ uint32_t get_cgroup_v1_classid(pid_t pid);
 int is_valid_ipv4(const char *ip);
 int is_valid_ipv6(const char *ip);
 bool is_loopback_ip(const char *ip);
-bool has_loopback_nameserver(void);
+unsigned int get_loopback_nameserver_families(void);
 int is_valid_bypass_str(const char *str);
 int is_pid_alive(pid_t pid);
 int parse_bypass_rules(Context *ctx);
@@ -176,5 +183,6 @@ enum ParseResult parse_args(Context *ctx, int argc, char *argv[]);
 int wait_for_process(pid_t pid);
 void drop_privileges(void);
 int check_process_ownership(pid_t pid);
+int verify_attached_process_ownership(pid_t pid);
 
 #endif

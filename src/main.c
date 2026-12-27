@@ -30,6 +30,7 @@ static void init_context(Context *ctx) {
     ctx->port = 1080;
     ctx->mode = MODE_REDIRECT;
     ctx->instance_pid = getpid();
+    ctx->target_pidfd = -1;
     ctx->invoked_as_setuid = (getuid() != 0);
 }
 
@@ -68,6 +69,11 @@ static void cleanup(void) {
 
     cleanup_iptables();
     cleanup_cgroup();
+
+    if (g_ctx.target_pidfd >= 0) {
+        close(g_ctx.target_pidfd);
+        g_ctx.target_pidfd = -1;
+    }
 
     free(g_ctx.custom_hosts);
     g_ctx.custom_hosts = NULL;
@@ -113,7 +119,7 @@ static int bind_mount_safe_file(const char *path, const char *dest, const char *
 
     char fd_path[64];
     snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
-    int rc = mount(fd_path, dest, NULL, MS_BIND, NULL);
+    int rc = mount(fd_path, dest, "", MS_BIND, NULL);
     int saved_errno = errno;
     close(fd);
     if (rc < 0) {
@@ -190,17 +196,35 @@ static void log_startup_info(bool is_attaching) {
         }
     }
 
-    if (!g_ctx.has_override_dns && !g_ctx.has_custom_resolvconf && g_ctx.mode == MODE_TPROXY) {
-        log_warn("No --override-dns provided. DNS queries to local stub resolvers (e.g., 127.0.0.53) will bypass the proxy and LEAK.");
+    if (!g_ctx.has_custom_resolvconf && g_ctx.mode == MODE_TPROXY) {
+        if (!g_ctx.has_override_dns) {
+            log_warn("No --override-dns provided. DNS queries to local stub resolvers (e.g., 127.0.0.53) will bypass the proxy and LEAK.");
+        } else if (!g_ctx.ipv4_only && !g_ctx.ipv6_only) {
+            unsigned int lo_ns = get_loopback_nameserver_families();
+            if (is_valid_ipv6(g_ctx.override_dns) && (lo_ns & LOOPBACK_NS_V4)) {
+                log_warn("--override-dns is IPv6 (%s), but /etc/resolv.conf uses an IPv4 loopback nameserver. "
+                         "IPv4 loopback DNS queries will bypass TProxy and LEAK (use -6 or --resolvconf).",
+                         g_ctx.override_dns);
+            } else if (is_valid_ipv4(g_ctx.override_dns) && (lo_ns & LOOPBACK_NS_V6) && has_ip6tables()) {
+                log_warn("--override-dns is IPv4 (%s), but /etc/resolv.conf uses an IPv6 loopback nameserver (::1). "
+                         "IPv6 loopback DNS queries will bypass TProxy and LEAK (use -4 or --resolvconf).",
+                         g_ctx.override_dns);
+            }
+        }
     }
 
     if (g_ctx.has_override_dns && !g_ctx.has_custom_resolvconf &&
         (g_ctx.mode == MODE_DIRECT || g_ctx.mode == MODE_REDIRECT) &&
-        !is_loopback_ip(g_ctx.override_dns) && has_loopback_nameserver()) {
-        log_warn("Host /etc/resolv.conf uses a loopback stub resolver (e.g., 127.0.0.53). "
-                 "In %s mode, DNAT --override-dns to %s cannot reroute loopback-sourced DNS packets "
-                 "when route_localnet=0; use --resolvconf instead.",
-                 g_ctx.mode == MODE_DIRECT ? "direct" : "redirect", g_ctx.override_dns);
+        !is_loopback_ip(g_ctx.override_dns)) {
+        unsigned int lo_ns = get_loopback_nameserver_families();
+        bool override_is_v6 = is_valid_ipv6(g_ctx.override_dns);
+        if ((override_is_v6 && (lo_ns & LOOPBACK_NS_V6)) ||
+            (!override_is_v6 && (lo_ns & LOOPBACK_NS_V4))) {
+            log_warn("Host /etc/resolv.conf uses a loopback stub resolver (e.g., 127.0.0.53). "
+                     "In %s mode, DNAT --override-dns to %s cannot reroute loopback-sourced DNS packets "
+                     "when route_localnet=0; use --resolvconf instead.",
+                     g_ctx.mode == MODE_DIRECT ? "direct" : "redirect", g_ctx.override_dns);
+        }
     }
 }
 
@@ -210,19 +234,22 @@ static void run_child_process(int sync_rd_fd, char **target_argv,
                               const struct sigaction *old_quit,
                               const struct sigaction *old_pipe,
                               const sigset_t *oldmask) {
-    // Restore original signal dispositions and mask before waiting/execing.
+    // Keep termination signals blocked until parent finishes cgroup + netfilter
+    // setup and releases the sync pipe; if parent aborts early, pipe EOF exits cleanly.
+    char sync_buf;
+    ssize_t nread;
+    while ((nread = read(sync_rd_fd, &sync_buf, 1)) == -1 && errno == EINTR);
+    close(sync_rd_fd);
+    if (nread <= 0)
+        _exit(1);
+
+    // Restore original signal dispositions and mask so any queued Ctrl+C/SIGTERM
+    // is delivered right here before namespace setup or execvp().
     sigaction(SIGTERM, old_term, NULL);
     sigaction(SIGHUP, old_hup, NULL);
     sigaction(SIGQUIT, old_quit, NULL);
     sigaction(SIGPIPE, old_pipe, NULL);
     sigprocmask(SIG_SETMASK, oldmask, NULL);
-
-    char sync_buf;
-    ssize_t nread;
-    while ((nread = read(sync_rd_fd, &sync_buf, 1)) == -1 && errno == EINTR);
-    if (nread <= 0)
-        _exit(1);
-    close(sync_rd_fd);
 
     bool has_mounts = (g_ctx.has_custom_hosts || g_ctx.has_custom_resolvconf || g_ctx.mount_count > 0);
     if (has_mounts) {
@@ -231,7 +258,7 @@ static void run_child_process(int sync_rd_fd, char **target_argv,
             _exit(1);
         }
 
-        if (mount("none", "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        if (mount("none", "/", "", MS_REC | MS_PRIVATE, NULL) != 0) {
             perror("mount MS_PRIVATE failed");
             _exit(1);
         }
@@ -247,7 +274,7 @@ static void run_child_process(int sync_rd_fd, char **target_argv,
             }
         }
         for (int i = 0; i < g_ctx.mount_count; i++) {
-            if (mount(g_ctx.mounts[i].src, g_ctx.mounts[i].dest, NULL, MS_BIND, NULL) < 0) {
+            if (mount(g_ctx.mounts[i].src, g_ctx.mounts[i].dest, "", MS_BIND, NULL) < 0) {
                 fprintf(stderr, "Failed to bind mount %s to %s: %s\n",
                         g_ctx.mounts[i].src, g_ctx.mounts[i].dest, strerror(errno));
                 _exit(1);
@@ -450,7 +477,6 @@ int main(int argc, char *argv[]) {
 
     bool is_attaching = g_ctx.is_attaching;
     if (is_attaching && check_process_ownership(g_ctx.target_pid) != 0) {
-        g_ctx.target_pid = 0;
         return 1;
     }
 
@@ -469,7 +495,6 @@ int main(int argc, char *argv[]) {
 
     if (g_ctx.dry_run) {
         pid_t dry_pid = is_attaching ? g_ctx.target_pid : g_ctx.instance_pid;
-        g_ctx.target_pid = dry_pid;
         if (create_cgroup(dry_pid) != 0 || setup_iptables() != 0) {
             return 1;
         }
@@ -491,6 +516,9 @@ int main(int argc, char *argv[]) {
     } else {
         sigemptyset(&mask);
         sigaddset(&mask, SIGINT);
+        sigaddset(&mask, SIGTERM);
+        sigaddset(&mask, SIGHUP);
+        sigaddset(&mask, SIGQUIT);
         sigprocmask(SIG_BLOCK, &mask, &oldmask);
     }
 
@@ -524,13 +552,21 @@ int main(int argc, char *argv[]) {
     }
 
     pid_t process_to_proxy = is_attaching ? g_ctx.target_pid : child_pid;
-    g_ctx.target_pid = process_to_proxy;
 
     // Create cgroup dir first (needed by iptables -m cgroup --path), install all
     // netfilter rules atomically, and only then move the target PID into the cgroup.
-    if (create_cgroup(process_to_proxy) != 0 ||
-        setup_iptables() != 0 ||
-        (g_keep_running && attach_pid_to_cgroup(process_to_proxy) != 0)) {
+    bool attach_ok = (create_cgroup(process_to_proxy) == 0 && setup_iptables() == 0);
+    if (attach_ok && g_keep_running) {
+        if (is_attaching && verify_attached_process_ownership(process_to_proxy) != 0) {
+            attach_ok = false;
+        } else if (attach_pid_to_cgroup(process_to_proxy) != 0) {
+            attach_ok = false;
+        } else if (is_attaching && verify_attached_process_ownership(process_to_proxy) != 0) {
+            attach_ok = false;
+        }
+    }
+
+    if (!attach_ok) {
         if (!is_attaching) {
             close(pipefd[1]);
             if (child_pid > 0) {

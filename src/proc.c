@@ -62,7 +62,15 @@ void drop_privileges(void) {
         }
         target_uid = (uid_t)parsed_uid;
         target_gid = (gid_t)parsed_gid;
-        pw = getpwuid(target_uid);
+        if (sudo_user[0] != '\0') {
+            pw = getpwnam(sudo_user);
+            if (pw && pw->pw_uid != target_uid) {
+                pw = NULL;
+            }
+        }
+        if (!pw) {
+            pw = getpwuid(target_uid);
+        }
         should_switch = true;
     }
 
@@ -124,39 +132,15 @@ void drop_privileges(void) {
     unsetenv("SUDO_COMMAND");
 }
 
-int wait_for_process(pid_t pid) {
-    int pidfd = my_pidfd_open(pid, 0);
-    if (pidfd >= 0) {
-        log_debug("Using pidfd to monitor PID %d", pid);
-        struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
-        while (g_keep_running) {
-            int ret = poll(&pfd, 1, 200);
-            if (ret > 0) {
-                close(pidfd);
-                return 0; // Exited
-            }
-            if (ret < 0 && errno != EINTR) {
-                log_error("poll pidfd failed");
-                break;
-            }
-        }
-        close(pidfd);
-    } else {
-        log_debug("Falling back to polling for PID %d", pid);
-        while (g_keep_running) {
-            if (!is_pid_alive(pid)) break;
-            usleep(100000);
-        }
-    }
-    return 0;
+static bool is_pidfd_exited(int pidfd) {
+    if (pidfd < 0) return false;
+    struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
+    int ret;
+    while ((ret = poll(&pfd, 1, 0)) < 0 && errno == EINTR);
+    return ret > 0;
 }
 
-int check_process_ownership(pid_t pid) {
-    if (!is_pid_alive(pid)) {
-        log_error("Target PID %d does not exist or is not running", pid);
-        return -1;
-    }
-
+static int verify_pid_uid(pid_t pid) {
     if (getuid() == 0) return 0; // root can attach to anything
 
     char path[256];
@@ -169,6 +153,81 @@ int check_process_ownership(pid_t pid) {
 
     if (st.st_uid != getuid()) {
         log_error("Permission denied: You do not own PID %d", pid);
+        return -1;
+    }
+    return 0;
+}
+
+int wait_for_process(pid_t pid) {
+    int pidfd = g_ctx.target_pidfd;
+    bool owns_pidfd = false;
+    if (pidfd < 0) {
+        pidfd = my_pidfd_open(pid, 0);
+        owns_pidfd = (pidfd >= 0);
+    }
+    if (pidfd >= 0) {
+        log_debug("Using pidfd to monitor PID %d", pid);
+        struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
+        while (g_keep_running) {
+            int ret = poll(&pfd, 1, 200);
+            if (ret > 0) {
+                if (owns_pidfd) close(pidfd);
+                return 0; // Exited
+            }
+            if (ret < 0 && errno != EINTR) {
+                log_error("poll pidfd failed");
+                break;
+            }
+        }
+        if (owns_pidfd) close(pidfd);
+    } else {
+        log_debug("Falling back to polling for PID %d", pid);
+        while (g_keep_running) {
+            if (!is_pid_alive(pid)) break;
+            usleep(100000);
+        }
+    }
+    return 0;
+}
+
+int check_process_ownership(pid_t pid) {
+    if (g_ctx.target_pidfd >= 0) {
+        close(g_ctx.target_pidfd);
+        g_ctx.target_pidfd = -1;
+    }
+
+    int pidfd = my_pidfd_open(pid, 0);
+    if (!is_pid_alive(pid) || is_pidfd_exited(pidfd)) {
+        if (pidfd >= 0) close(pidfd);
+        log_error("Target PID %d does not exist or is not running", pid);
+        return -1;
+    }
+
+    if (verify_pid_uid(pid) != 0) {
+        if (pidfd >= 0) close(pidfd);
+        return -1;
+    }
+
+    if (is_pidfd_exited(pidfd)) {
+        close(pidfd);
+        log_error("Target PID %d exited during validation", pid);
+        return -1;
+    }
+
+    g_ctx.target_pidfd = pidfd;
+    return 0;
+}
+
+int verify_attached_process_ownership(pid_t pid) {
+    if (is_pidfd_exited(g_ctx.target_pidfd) || !is_pid_alive(pid)) {
+        log_error("Target PID %d exited before attachment completed", pid);
+        return -1;
+    }
+    if (verify_pid_uid(pid) != 0) {
+        return -1;
+    }
+    if (is_pidfd_exited(g_ctx.target_pidfd)) {
+        log_error("Target PID %d exited during attachment", pid);
         return -1;
     }
     return 0;

@@ -35,7 +35,7 @@ target_compile_definitions(cproxy PRIVATE _GNU_SOURCE)
 # Hardening & Security Compilation Flags (matching Makefile)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(cproxy PRIVATE
-        -Wall -Wextra -Werror
+        -Wall -Wextra -Wstrict-prototypes -Wmissing-prototypes -Wshadow -Wformat=2 -Werror
         $<$<NOT:$<CONFIG:Debug>>:-O2>
         $<$<NOT:$<CONFIG:Debug>>:-D_FORTIFY_SOURCE=2>
         -fstack-protector-strong

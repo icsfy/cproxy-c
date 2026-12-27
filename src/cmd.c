@@ -1,4 +1,6 @@
 #include "cproxy.h"
+#include <dirent.h>
+#include <sys/syscall.h>
 
 void cmd_init(CmdBuf *cmd, const char *prog) {
     cmd->argc = 0;
@@ -99,6 +101,32 @@ static void redirect_stdin_devnull(void) {
     }
 }
 
+static void close_inherited_fds(void) {
+#ifdef SYS_close_range
+    if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
+        return;
+    }
+#endif
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir) {
+        int dfd = dirfd(dir);
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            long fd = -1;
+            if (parse_strict_long(ent->d_name, 3, INT_MAX, &fd) == 0 && (int)fd != dfd) {
+                close((int)fd);
+            }
+        }
+        closedir(dir);
+        return;
+    }
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 1024;
+    for (int fd = 3; fd < (int)max_fd; fd++) {
+        close(fd);
+    }
+}
+
 static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
     if (cmd->overflow || cmd->argc <= 0) {
         if (!silent) log_error("Command argument list invalid or exceeded limit (%d)", CMD_MAX_ARGS - 1);
@@ -129,6 +157,7 @@ static int cmd_exec_internal(const CmdBuf *cmd, bool silent, bool is_probe) {
                 if (devnull > STDERR_FILENO) close(devnull);
             }
         }
+        close_inherited_fds();
         execvp(cmd->argv[0], (char *const *)cmd->argv);
         _exit(127);
     } else if (pid > 0) {
@@ -235,6 +264,7 @@ FILE *cmd_popen(const CmdBuf *cmd, pid_t *pid_out) {
             }
         }
 
+        close_inherited_fds();
         execvp(cmd->argv[0], (char *const *)cmd->argv);
         _exit(127);
     }

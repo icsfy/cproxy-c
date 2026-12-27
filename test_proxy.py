@@ -173,11 +173,19 @@ def create_tcp_socket(mode, port, reuse_addr):
             raise
         return s
     elif mode == "redirect":
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            bind_addr = ('::', port)
+        except OSError as e:
+            if e.errno != errno.EAFNOSUPPORT:
+                raise
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            bind_addr = ('0.0.0.0', port)
         try:
             if reuse_addr:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            s.bind(('0.0.0.0', port))
+            s.bind(bind_addr)
             s.listen(5)
         except Exception:
             s.close()
@@ -252,13 +260,23 @@ def serve_redirect(s, port, tag):
 
         while True:
             conn, addr = s.accept()
+            orig_dst = None
             try:
-                # IPv4
+                # IPv4 (including IPv4-mapped IPv6 sockets)
                 dst = conn.getsockopt(SOL_IP, SO_ORIGINAL_DST, 16)
                 srv_port, srv_ip = struct.unpack("!2xH4s8x", dst)
                 orig_dst = (socket.inet_ntoa(srv_ip), srv_port)
-                print(f"Accepted Redirect connection from {addr} to original destination {orig_dst}")
             except Exception:
+                try:
+                    # Native IPv6 (IP6T_SO_ORIGINAL_DST = 80)
+                    dst6 = conn.getsockopt(socket.IPPROTO_IPV6, SO_ORIGINAL_DST, 28)
+                    srv_port, srv_ip6 = struct.unpack("!2xH4x16s4x", dst6)
+                    orig_dst = (socket.inet_ntop(socket.AF_INET6, srv_ip6), srv_port)
+                except Exception:
+                    pass
+            if orig_dst:
+                print(f"Accepted Redirect connection from {addr} to original destination {orig_dst}")
+            else:
                 print(f"Accepted connection from {addr} (original destination unknown)")
 
             conn.sendall(response)

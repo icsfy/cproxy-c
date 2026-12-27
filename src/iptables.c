@@ -14,8 +14,20 @@ typedef struct {
     const char *mark_hex;
 } ParentMatch;
 
-static int get_tproxy_mark(pid_t id) {
-    return (int)id + TPROXY_MARK_OFFSET;
+static uint32_t get_tproxy_mark(pid_t id) {
+    return (uint32_t)id + TPROXY_MARK_OFFSET;
+}
+
+static bool parse_cproxy_mark_to_pid(unsigned long parsed_mark, pid_t *pid_out) {
+    const unsigned long offsets[] = { TPROXY_MARK_OFFSET, TPROXY_LEGACY_MARK_OFFSET };
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        if (parsed_mark > offsets[i] &&
+            parsed_mark - offsets[i] <= (unsigned long)MAX_LINUX_PID) {
+            *pid_out = (pid_t)(parsed_mark - offsets[i]);
+            return true;
+        }
+    }
+    return false;
 }
 
 static void delete_stale_jumps_by_linenum(const char *parent_chain, const char *stale_chain,
@@ -65,12 +77,47 @@ static void ip_cmd_init(CmdBuf *cmd, int family) {
     }
 }
 
-static int setup_tproxy_routing(int mark, int family) {
+static bool table_has_routes(int family, const char *table_dec, bool *has_cproxy_local, bool *has_foreign) {
+    *has_cproxy_local = false;
+    *has_foreign = false;
+
+    CmdBuf show_route;
+    ip_cmd_init(&show_route, family);
+    cmd_add2(&show_route, "route", "show");
+    cmd_add2(&show_route, "table", table_dec);
+
+    pid_t route_pid = -1;
+    FILE *rfp = cmd_popen(&show_route, &route_pid);
+    if (!rfp) return false;
+
+    char rline[1024];
+    while (fgets(rline, sizeof(rline), rfp)) {
+        if (rline[0] == '\n' || rline[0] == '\0') continue;
+        if (strstr(rline, "local") && strstr(rline, "dev lo")) {
+            *has_cproxy_local = true;
+        } else {
+            *has_foreign = true;
+        }
+    }
+    cmd_pclose(rfp, route_pid);
+    return true;
+}
+
+static int setup_tproxy_routing(uint32_t mark, int family) {
     bool is_ipv6 = (family == AF_INET6);
     const char *any_addr = is_ipv6 ? "::/0" : "0.0.0.0/0";
     char mark_hex[32], table_dec[32];
     snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
-    snprintf(table_dec, sizeof(table_dec), "%d", mark);
+    snprintf(table_dec, sizeof(table_dec), "%u", mark);
+
+    if (!g_ctx.dry_run) {
+        bool has_cproxy_local = false, has_foreign = false;
+        table_has_routes(family, table_dec, &has_cproxy_local, &has_foreign);
+        if (has_foreign) {
+            log_error("Policy routing table %s already contains third-party routes; refusing to overwrite.", table_dec);
+            return -1;
+        }
+    }
 
     log_debug("Setting up TProxy routing for %s (mark: %s)", is_ipv6 ? "IPv6" : "IPv4", mark_hex);
 
@@ -94,19 +141,22 @@ static int setup_tproxy_routing(int mark, int family) {
     return 0;
 }
 
-static void cleanup_tproxy_routing(int mark, int family) {
-    if (mark <= 0) return;
+static int cleanup_tproxy_routing(uint32_t mark, int family) {
+    if (mark == 0) return 0;
     char mark_hex[32], table_dec[32];
     snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
-    snprintf(table_dec, sizeof(table_dec), "%d", mark);
+    snprintf(table_dec, sizeof(table_dec), "%u", mark);
 
     CmdBuf del_rule;
     ip_cmd_init(&del_rule, family);
     cmd_add2(&del_rule, "rule", "delete");
     cmd_add2(&del_rule, "fwmark", mark_hex);
     cmd_add2(&del_rule, "table", table_dec);
+    int deleted = 0;
     if (!g_ctx.dry_run) {
-        while (cmd_run(&del_rule, true) == 0);
+        while (cmd_run(&del_rule, true) == 0) {
+            deleted++;
+        }
     } else {
         cmd_run(&del_rule, true);
     }
@@ -116,6 +166,7 @@ static void cleanup_tproxy_routing(int mark, int family) {
     cmd_add2(&flush_route, "route", "flush");
     cmd_add2(&flush_route, "table", table_dec);
     cmd_run(&flush_route, true);
+    return deleted;
 }
 
 static void destroy_chain(const char *table, const char *chain, const char *parent,
@@ -171,11 +222,35 @@ static int apply_bypass_rules(const char *chain, const char *table, const char *
     if (g_ctx.bypass_count == 0) return 0;
 
     bool is_ipv6 = (strcmp(ipt_cmd, "ip6tables") == 0);
+    char batch[2048];
+    size_t pos = 0;
+    batch[0] = '\0';
+
     for (int i = 0; i < g_ctx.bypass_count; i++) {
-        if (g_ctx.bypass_rules[i].is_v6 == is_ipv6) {
+        if (g_ctx.bypass_rules[i].is_v6 != is_ipv6) continue;
+
+        const char *addr = g_ctx.bypass_rules[i].addr;
+        size_t alen = strlen(addr);
+        size_t needed = (pos > 0 ? 1 : 0) + alen;
+
+        if (pos > 0 && pos + needed >= sizeof(batch)) {
             CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", table, "-A", chain,
-                               "-d", g_ctx.bypass_rules[i].addr, "-j", "RETURN", NULL));
+                               "-d", batch, "-j", "RETURN", NULL));
+            pos = 0;
+            batch[0] = '\0';
         }
+
+        if (pos > 0) {
+            batch[pos++] = ',';
+        }
+        memcpy(batch + pos, addr, alen);
+        pos += alen;
+        batch[pos] = '\0';
+    }
+
+    if (pos > 0) {
+        CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", table, "-A", chain,
+                           "-d", batch, "-j", "RETURN", NULL));
     }
     return 0;
 }
@@ -288,7 +363,7 @@ static int setup_redirect(pid_t pid, const CgroupMatch *cg) {
     return 0;
 }
 
-static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch *cg, int mark, const char *mark_hex) {
+static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch *cg, uint32_t mark, const char *mark_hex) {
     bool is_ipv6 = (family == AF_INET6);
     const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
     const char *lo_ip = is_ipv6 ? "::1" : "127.0.0.1";
@@ -304,7 +379,6 @@ static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch
 
     ParentMatch mark_pm = { .use_mark = true, .cg = NULL, .mark_hex = mark_hex };
     CHECK(create_chain("mangle", pre, "PREROUTING", ipt_cmd, &mark_pm));
-    CHECK(apply_bypass_rules(pre, "mangle", ipt_cmd));
 
     if (g_ctx.dns_port != g_ctx.port) {
         CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "mangle", "-A", pre,
@@ -358,7 +432,7 @@ static int apply_tproxy_rules_for_family(int family, pid_t id, const CgroupMatch
 }
 
 static int setup_tproxy(pid_t pid, const CgroupMatch *cg) {
-    int mark = get_tproxy_mark(pid);
+    uint32_t mark = get_tproxy_mark(pid);
     char mark_hex[32];
     snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
 
@@ -393,18 +467,27 @@ static int setup_tproxy(pid_t pid, const CgroupMatch *cg) {
     return 0;
 }
 
-static int setup_trace(pid_t id, const CgroupMatch *cg) {
+static int apply_trace_rules_for_family(int family, pid_t id, const CgroupMatch *cg) {
+    bool is_ipv6 = (family == AF_INET6);
+    const char *ipt_cmd = is_ipv6 ? "ip6tables" : "iptables";
+    char out[64];
+    get_chain_name(out, sizeof(out), "TR_OUT", id, is_ipv6);
+
+    g_ctx.created_resources |= is_ipv6 ? RES_V6_TR : RES_V4_TR;
+
     ParentMatch pm = { .use_mark = false, .cg = cg, .mark_hex = NULL };
+    CHECK(create_chain("raw", out, "OUTPUT", ipt_cmd, &pm));
+    CHECK(apply_bypass_rules(out, "raw", ipt_cmd));
+    CHECK(cmd_run_args(false, ipt_cmd, "-w", "-t", "raw", "-A", out,
+                       "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
+    CHECK(link_chain("raw", out, "OUTPUT", ipt_cmd, &pm));
+    return 0;
+}
+
+static int setup_trace(pid_t id, const CgroupMatch *cg) {
     if (!g_ctx.ipv6_only) {
         if (has_iptables()) {
-            char out4[64];
-            get_chain_name(out4, sizeof(out4), "TR_OUT", id, false);
-            g_ctx.created_resources |= RES_V4_TR;
-            CHECK(create_chain("raw", out4, "OUTPUT", "iptables", &pm));
-            CHECK(apply_bypass_rules(out4, "raw", "iptables"));
-            CHECK(cmd_run_args(false, "iptables", "-w", "-t", "raw", "-A", out4,
-                               "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
-            CHECK(link_chain("raw", out4, "OUTPUT", "iptables", &pm));
+            CHECK(apply_trace_rules_for_family(AF_INET, id, cg));
         }
     } else if (has_iptables()) {
         CHECK(apply_block_family(AF_INET, id, cg));
@@ -412,14 +495,7 @@ static int setup_trace(pid_t id, const CgroupMatch *cg) {
 
     if (!g_ctx.ipv4_only) {
         if (has_ip6tables()) {
-            char out6[64];
-            get_chain_name(out6, sizeof(out6), "TR_OUT", id, true);
-            g_ctx.created_resources |= RES_V6_TR;
-            CHECK(create_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
-            CHECK(apply_bypass_rules(out6, "raw", "ip6tables"));
-            CHECK(cmd_run_args(false, "ip6tables", "-w", "-t", "raw", "-A", out6,
-                               "-j", "LOG", "--log-prefix", "cproxy: ", NULL));
-            CHECK(link_chain("raw", out6, "OUTPUT", "ip6tables", &pm));
+            CHECK(apply_trace_rules_for_family(AF_INET6, id, cg));
         } else if (g_ctx.ipv6_only) {
             log_error("IPv6 support requested (--ipv6-only) but ip6tables not available.");
             return -1;
@@ -476,33 +552,33 @@ void cleanup_iptables(void) {
     init_cgroup_match(&cg, id);
     ParentMatch cg_pm = { .use_mark = false, .cg = &cg, .mark_hex = NULL };
 
-    int mark = get_tproxy_mark(id);
+    uint32_t mark = get_tproxy_mark(id);
     char mark_hex[32];
     snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
     ParentMatch mark_pm = { .use_mark = true, .cg = NULL, .mark_hex = mark_hex };
 
     typedef struct {
-        uint32_t flag;
         const char *table;
         const char *prefix;
         const char *parent;
+        uint32_t flag;
         bool ipv6;
         bool use_mark;
     } ChainCleanupDesc;
 
     static const ChainCleanupDesc chains[] = {
-        { RES_V4_RD,  "nat",    "RD_OUT",  "OUTPUT",     false, false },
-        { RES_V6_RD,  "nat",    "RD_OUT",  "OUTPUT",     true,  false },
-        { RES_V4_BLK, "raw",    "BLK_OUT", "OUTPUT",     false, false },
-        { RES_V6_BLK, "raw",    "BLK_OUT", "OUTPUT",     true,  false },
-        { RES_V4_TP,  "mangle", "TP_PRE",  "PREROUTING", false, true  },
-        { RES_V4_TP,  "mangle", "TP_OUT",  "OUTPUT",     false, false },
-        { RES_V6_TP,  "mangle", "TP_PRE",  "PREROUTING", true,  true  },
-        { RES_V6_TP,  "mangle", "TP_OUT",  "OUTPUT",     true,  false },
-        { RES_V4_DNS, "nat",    "TP_DNS",  "OUTPUT",     false, false },
-        { RES_V6_DNS, "nat",    "TP_DNS",  "OUTPUT",     true,  false },
-        { RES_V4_TR,  "raw",    "TR_OUT",  "OUTPUT",     false, false },
-        { RES_V6_TR,  "raw",    "TR_OUT",  "OUTPUT",     true,  false },
+        { "nat",    "RD_OUT",  "OUTPUT",     RES_V4_RD,  false, false },
+        { "nat",    "RD_OUT",  "OUTPUT",     RES_V6_RD,  true,  false },
+        { "raw",    "BLK_OUT", "OUTPUT",     RES_V4_BLK, false, false },
+        { "raw",    "BLK_OUT", "OUTPUT",     RES_V6_BLK, true,  false },
+        { "mangle", "TP_PRE",  "PREROUTING", RES_V4_TP,  false, true  },
+        { "mangle", "TP_OUT",  "OUTPUT",     RES_V4_TP,  false, false },
+        { "mangle", "TP_PRE",  "PREROUTING", RES_V6_TP,  true,  true  },
+        { "mangle", "TP_OUT",  "OUTPUT",     RES_V6_TP,  true,  false },
+        { "nat",    "TP_DNS",  "OUTPUT",     RES_V4_DNS, false, false },
+        { "nat",    "TP_DNS",  "OUTPUT",     RES_V6_DNS, true,  false },
+        { "raw",    "TR_OUT",  "OUTPUT",     RES_V4_TR,  false, false },
+        { "raw",    "TR_OUT",  "OUTPUT",     RES_V6_TR,  true,  false },
     };
 
     char chain[64];
@@ -759,8 +835,8 @@ static void cleanup_stale_ip_rules(void) {
             if (endptr == p + 9 || (*endptr != ' ' && *endptr != '\t' && *endptr != '\n' && *endptr != '\0')) {
                 continue;
             }
-            if (parsed_mark <= (unsigned long)TPROXY_MARK_OFFSET ||
-                parsed_mark - (unsigned long)TPROXY_MARK_OFFSET > (unsigned long)MAX_LINUX_PID) {
+            pid_t pid = 0;
+            if (!parse_cproxy_mark_to_pid(parsed_mark, &pid)) {
                 continue;
             }
             mark = (unsigned int)parsed_mark;
@@ -774,57 +850,24 @@ static void cleanup_stale_ip_rules(void) {
             if (!tp || sscanf(tp + offset, "%u", &table) != 1) continue;
             if (mark != table) continue;
 
-            pid_t pid = (pid_t)(mark - (unsigned int)TPROXY_MARK_OFFSET);
             if (is_pid_alive(pid)) continue;
 
-            // Verify this table was actually created by cproxy (contains "local" and "dev lo")
-            // to avoid accidentally destroying WireGuard or custom policy routing tables
+            // Verify this table was actually created by cproxy (contains "local" and "dev lo"
+            // and no foreign routes) to avoid accidentally destroying WireGuard or custom tables.
             char table_dec[32], mark_hex[32];
             snprintf(table_dec, sizeof(table_dec), "%u", table);
             snprintf(mark_hex, sizeof(mark_hex), "0x%x", mark);
 
-            CmdBuf show_route;
-            ip_cmd_init(&show_route, family);
-            cmd_add2(&show_route, "route", "show");
-            cmd_add2(&show_route, "table", table_dec);
-
-            pid_t route_pid = -1;
-            FILE *rfp = cmd_popen(&show_route, &route_pid);
-            bool is_cproxy_table = false;
-            if (rfp) {
-                char rline[256];
-                while (fgets(rline, sizeof(rline), rfp)) {
-                    if (strstr(rline, "local") && strstr(rline, "dev lo")) {
-                        is_cproxy_table = true;
-                        break;
-                    }
-                }
-                cmd_pclose(rfp, route_pid);
-            }
-            if (!is_cproxy_table) continue;
+            bool has_cproxy_local = false, has_foreign = false;
+            table_has_routes(family, table_dec, &has_cproxy_local, &has_foreign);
+            if (!has_cproxy_local || has_foreign) continue;
 
             if (g_ctx.dry_run) {
                 log_info("[DRY-RUN] Would remove stale ip rule for mark %s (table %u)", mark_hex, table);
                 continue;
             }
 
-            CmdBuf del_rule;
-            ip_cmd_init(&del_rule, family);
-            cmd_add2(&del_rule, "rule", "delete");
-            cmd_add2(&del_rule, "fwmark", mark_hex);
-            cmd_add2(&del_rule, "table", table_dec);
-            int deleted = 0;
-            while (cmd_run(&del_rule, true) == 0) {
-                deleted++;
-            }
-
-            CmdBuf flush_route;
-            ip_cmd_init(&flush_route, family);
-            cmd_add2(&flush_route, "route", "flush");
-            cmd_add2(&flush_route, "table", table_dec);
-            cmd_run(&flush_route, true);
-
-            if (deleted > 0) {
+            if (cleanup_tproxy_routing(mark, family) > 0) {
                 log_info("Removed stale ip rule for mark %s (table %u)", mark_hex, table);
             }
         }
